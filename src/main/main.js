@@ -72,7 +72,7 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 /**
  * @typedef {{
  *   window?: { x: number, y: number }, scale: number, locked: boolean, clickThrough: boolean,
- *   avatar: { state?: Record<string, string>, ui?: Record<string, boolean> }
+ *   avatar: { state?: Record<string, string>, ui?: Record<string, boolean>, look?: string }
  * }} Store
  */
 
@@ -95,6 +95,8 @@ let tray = null;
 let avatar = {
   state: {},
   ui: { bubble: true, hooks: true, mute: false },
+  look: 'cursor',
+  looks: ['cursor'],
   options: /** @type {Record<string, string[]>} */ ({}),
 };
 /** @type {(info: { ok: boolean, error?: string }) => void} */
@@ -200,6 +202,8 @@ const isRecord = (/** @type {unknown} */ v) =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const CUE_NAME_RE = /^[\p{L}\p{N}_.-]{1,40}$/u;
+const LOOK_NAME_RE = /^[a-z][a-z0-9_]{0,31}$/;
+const isLookName = (/** @type {unknown} */ v) => typeof v === 'string' && LOOK_NAME_RE.test(v);
 
 ipcMain.on('avatar:changed', (event, info) => {
   if (!fromAvatar(event) || !isRecord(info)) return;
@@ -225,8 +229,17 @@ ipcMain.on('avatar:changed', (event, info) => {
       mute: typeof info.ui.mute === 'boolean' ? info.ui.mute : next.ui.mute,
     };
   }
+  if (isLookName(info.look)) {
+    next.look = info.look;
+  }
+  if (Array.isArray(info.looks) && info.looks.length <= 32) {
+    const looks = Array.from(info.looks, (/** @type {unknown} */ x) => x);
+    if (looks.every(isLookName)) {
+      next.looks = /** @type {string[]} */ (looks);
+    }
+  }
   avatar = next;
-  store.avatar = { state: avatar.state, ui: avatar.ui };
+  store.avatar = { state: avatar.state, ui: avatar.ui, look: avatar.look };
   persist();
   buildMenu();
 });
@@ -311,6 +324,8 @@ function send(command) {
 function menuTemplate() {
   const ui = avatar.ui;
   const outfits = avatar.options.outfit ?? [];
+  const offLook = avatar.looks.includes('user') ? 'user' : avatar.looks.find((l) => l !== 'cursor');
+  const followingCursor = avatar.look === 'cursor';
   const voice = loadSwitches(settingsPath()).voice;
   return [
     {
@@ -318,7 +333,7 @@ function menuTemplate() {
       type: 'checkbox',
       checked: voice,
       enabled: !voiceBusy,
-      click: () => runVoice([voice ? 'off' : 'on']),
+      click: () => runVoice([loadSwitches(settingsPath()).voice ? 'off' : 'on']),
     },
     ...voiceSubmenu('Voice model', 'model', voiceMenu.models),
     ...voiceSubmenu('Speaking voice', 'voice', voiceMenu.voices),
@@ -350,6 +365,13 @@ function menuTemplate() {
       click: () => send({ op: 'ui', mute: !ui.mute }),
     },
     {
+      label: 'Follow cursor',
+      type: 'checkbox',
+      checked: followingCursor,
+      enabled: !followingCursor || Boolean(offLook),
+      click: () => send({ look: followingCursor ? offLook : 'cursor' }),
+    },
+    {
       label: 'Outfit',
       enabled: outfits.length > 0,
       submenu: outfits.map((o) => ({
@@ -376,6 +398,7 @@ function menuTemplate() {
       click: () => {
         store.locked = !store.locked;
         persist();
+        buildMenu();
       },
     },
     {
@@ -386,6 +409,7 @@ function menuTemplate() {
         store.clickThrough = !store.clickThrough;
         updateMouse();
         persist();
+        buildMenu();
       },
     },
     {
@@ -474,13 +498,16 @@ function runVoice(args) {
   child.once('close', done);
 }
 
+let trayBuilds = 0;
 function buildMenu() {
+  trayBuilds += 1;
   tray?.setContextMenu(Menu.buildFromTemplate(menuTemplate()));
 }
 // The e2e suite reads and clicks the tray items here (a native tray menu cannot be driven).
 if (E2E) {
   Object.assign(globalThis, {
     __echanTray: menuTemplate,
+    __echanTrayBuilds: () => trayBuilds,
     __echanTrayIcon: () => ({
       empty: trayIcon.isEmpty(),
       template: trayIcon.isTemplateImage(),
@@ -578,6 +605,8 @@ async function start() {
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   if (HIDDEN) win.setOpacity(0); // the suite still reads her pixels
   win.once('ready-to-show', () => (E2E ? win?.showInactive() : win?.show()));
+  win.on('show', buildMenu);
+  win.on('hide', buildMenu);
   win.on('blur', stopDrag);
   win.on('closed', () => {
     stopDrag();
@@ -588,7 +617,12 @@ async function start() {
 
   tray = new Tray(HIDDEN ? nativeImage.createEmpty() : trayIcon);
   tray.setToolTip('E-chan');
-  if (process.platform === 'win32') tray.on('click', () => tray?.popUpContextMenu());
+  if (process.platform === 'win32') {
+    tray.on('click', () => {
+      buildMenu();
+      tray?.popUpContextMenu();
+    });
+  }
   buildMenu();
   refreshVoices();
 

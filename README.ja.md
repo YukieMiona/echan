@@ -21,7 +21,7 @@
 - **2 段階のエージェント制御** — 小規模なモデルでも安定して扱える短いキュー名（`echan cue teasing`、`echan state outfit=pop`）に加え、任意のリグパラメーター、表情、クリップ、タイムラインを直接制御できます。
 - **4 通りの独立した動作モード** — 音声＋アバター、音声のみ、アバターのみ、両方オフの 4 通りから選べます。
 - **ローカル専用の IPC** — ユーザーごとの Unix ソケット（パーミッション 0600）または Windows 名前付きパイプを使用し、ユーザーごとの `auth.token` で認証します。TCP ポートや外部ホスティングサービスは使いません。
-- **独自のモデルと音声に対応** — `echan fetch` で固定版のエーちゃん v2.2 モデルを導入できるほか、任意の [live2d-from-image](https://github.com/shino369/live2d-from-image) WebGL 書き出しデータや独自のリファレンス音声を取り込めます。
+- **独自のモデルと音声に対応** — `echan fetch` で固定版のエーちゃん v2.3 モデルを導入できるほか、任意の [live2d-from-image](https://github.com/shino369/live2d-from-image) WebGL 書き出しデータや独自のリファレンス音声を取り込めます。
 
 ## 動作要件
 
@@ -37,13 +37,13 @@
 ```bash
 git clone https://github.com/shino369/echan.git && cd echan
 pnpm install
-node cli/echan.js fetch          # E-chan v2.2 model (verified against assets.json)
+node cli/echan.js fetch          # E-chan v2.3 model (verified against assets.json)
 node cli/echan.js setup          # checks each requirement, with Fix lines if anything is missing
 node cli/echan.js avatar on      # show E-chan on the desktop (and/or: voice on)
 node cli/echan.js install        # hooks and skill for Claude Code, Codex, agy
 ```
 
-`fetch` はバージョン固定のエーちゃんモデルリリースアセット（`model-v2.2`）をダウンロードし、[assets.json](assets.json) と照合してバイトサイズと SHA-256 を検証します。このモデルは個人・非商用のローカル利用に限定されます。詳細は [LICENSE](LICENSE) を参照してください。
+`fetch` はバージョン固定のエーちゃんモデルリリースアセット（`model-v2.3`）をダウンロードし、[assets.json](assets.json) と照合してバイトサイズと SHA-256 を検証します。このモデルは個人・非商用のローカル利用に限定されます。詳細は [LICENSE](LICENSE) を参照してください。
 
 <a id="bring-your-own-model-and-voice"></a>
 
@@ -82,7 +82,7 @@ node cli/echan.js voice off    # or avatar off; any of the four mixes works
 
 - ドラッグで移動し、アバター上でマウスホイールをスクロールすると拡大・縮小（50〜200 %）できます。ウィンドウの右下角の位置は維持されます。
 - 頭をクリックすると撫でられ、それ以外の場所をクリックすると照れ、ダブルクリックすると驚きます。
-- アバターを右クリックするか、トレイ／メニューバーアイコンから操作できます。音声のオン・オフ、Voice model と Speaking voice（ダウンロード済みのモデルと、現在のモデル用に作成された音声のみ表示）、表示／非表示、セリフ枠、フックのリアクション、ミュート、衣装、サイズ、位置の固定、常時クリック透過、位置のリセット、終了が選べます。
+- アバターを右クリックするか、トレイ／メニューバーアイコンから操作できます。音声のオン・オフ、Voice model と Speaking voice（ダウンロード済みのモデルと、現在のモデル用に作成された音声のみ表示）、表示／非表示、セリフ枠、フックのリアクション、ミュート、カーソル追従、衣装、サイズ、位置の固定、常時クリック透過、位置のリセット、終了が選べます。
 - 透明部分のクリックは背後のウィンドウに透過します。
 - 位置、サイズ、衣装、各種スイッチの状態は、データフォルダー内の `state.json` に保存されます。
 
@@ -157,8 +157,8 @@ pnpm test:e2e # Playwright against Electron; needs an imported model (or ECHAN_E
 ### モデルのリリース手順（メンテナー向け）
 
 ```bash
-node cli/echan.js pack-model --version 2.2 --out /tmp   # pins name, size, SHA-256 in assets.json
-gh release create model-v2.2 /tmp/echan-model-2.2.tar.gz -R shino369/echan
+node cli/echan.js pack-model --version 2.3 --out /tmp   # pins name, size, SHA-256 in assets.json
+gh release create model-v2.3 /tmp/echan-model-2.3.tar.gz -R shino369/echan
 ```
 
 `fetch` がそのアーカイブのみを受け入れるよう、リリースに合わせて `assets.json` をコミットしてください。

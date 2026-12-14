@@ -185,3 +185,58 @@ test('returns a transparent PNG snapshot', async () => {
   expect(corner.alpha).toBe(0);
   expect(corner.width).toBeGreaterThan(100);
 });
+
+test('toggles Follow cursor from the tray menu and reflects look commands', async () => {
+  const followItem = () =>
+    ctx.app.evaluate(() => {
+      const items = /** @type {any[]} */ (/** @type {any} */ (globalThis).__echanTray());
+      const item = items.find((i) => i.label === 'Follow cursor');
+      return item ? { checked: item.checked, enabled: item.enabled } : null;
+    });
+  const clickFollow = () =>
+    ctx.app.evaluate(() => {
+      const items = /** @type {any[]} */ (/** @type {any} */ (globalThis).__echanTray());
+      items.find((i) => i.label === 'Follow cursor')?.click();
+    });
+
+  await command({ look: 'user' });
+  await pause(150);
+  expect(await followItem()).toEqual({ checked: false, enabled: true });
+
+  await clickFollow();
+  await pause(800);
+  expect((await get('/v1/state')).json.look).toBe('cursor');
+  expect(await followItem()).toEqual({ checked: true, enabled: true });
+  const savedOn = JSON.parse(readFileSync(path.join(ctx.home, 'state.json'), 'utf8'));
+  expect(savedOn.avatar.look).toBe('cursor');
+
+  await clickFollow();
+  await pause(200);
+  expect((await get('/v1/state')).json.look).toBe('user');
+  expect(await followItem()).toEqual({ checked: false, enabled: true });
+
+  // Restore cursor following for subsequent checks.
+  await clickFollow();
+  await pause(150);
+  expect((await get('/v1/state')).json.look).toBe('cursor');
+});
+
+test('keeps Lock position and Always click through checkboxes in sync', async () => {
+  const toggleAndRead = (/** @type {string} */ label) =>
+    ctx.app.evaluate((_e, lbl) => {
+      const before = /** @type {any} */ (globalThis).__echanTrayBuilds();
+      const items = /** @type {any[]} */ (/** @type {any} */ (globalThis).__echanTray());
+      items.find((i) => i.label === lbl)?.click();
+      const after = /** @type {any} */ (globalThis).__echanTrayBuilds();
+      const updated = /** @type {any[]} */ (/** @type {any} */ (globalThis).__echanTray());
+      return { checked: updated.find((i) => i.label === lbl)?.checked, rebuilt: after > before };
+    }, label);
+
+  expect(await toggleAndRead('Lock position')).toEqual({ checked: true, rebuilt: true });
+  expect((await get('/v1/state')).json.window.locked).toBe(true);
+  expect(await toggleAndRead('Lock position')).toEqual({ checked: false, rebuilt: true });
+
+  expect(await toggleAndRead('Always click through')).toEqual({ checked: true, rebuilt: true });
+  expect((await get('/v1/state')).json.window.clickThrough).toBe(true);
+  expect(await toggleAndRead('Always click through')).toEqual({ checked: false, rebuilt: true });
+});

@@ -7,7 +7,7 @@ voice engine is in [design.md](design.md); how to use and control her is in the
 [README](../README.md) and [skills/echan/SKILL.md](../skills/echan/SKILL.md). This page is the
 reference for the rig, the app's internals, and the protocol.
 
-## 1. The rig (E-chan v2.2)
+## 1. The rig (E-chan v2.3)
 
 The model comes from a PSD2Live single-file viewer (`Echan.html`), which inlines the PSD2Live web
 player (`P2LPlayer`, WebGL 1, MIT), its WebAssembly runtime (MIT), and the rig with its textures.
@@ -63,9 +63,10 @@ artwork and is never committed.
   the renderer reads the canvas alpha under each forwarded move and asks main to take clicks
   while the cursor is over her. Clicks on empty pixels reach the windows below.
 - Gaze: polls `screen.getCursorScreenPoint()` every 33 ms and sends the cursor relative to her
-  head, so her eyes and head follow the mouse anywhere on the screen (look mode `cursor`).
-- Single instance (`requestSingleInstanceLock`). Window position, scale, outfit, and the menu
-  switches persist in `state.json` in the data folder.
+  head, so her eyes and head follow the mouse anywhere on the screen (look mode `cursor`, toggled
+  via the **Follow cursor** menu item).
+- Single instance (`requestSingleInstanceLock`). Window position, scale, outfit, look mode, and the
+  menu switches persist in `state.json` in the data folder.
 - Assets load over a custom `echan:` protocol; the control server is §4.1.
 
 ### 3.2 Renderer (`src/renderer/`)
