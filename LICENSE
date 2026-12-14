@@ -31,12 +31,14 @@ E-chan (エーちゃん) Live2D model and artwork
 Rights holder: shino369. All rights reserved.
 This covers the E-chan model (the rig, the exported viewer, and the
 illustration, parts, expressions, and outfits in them) and every image or video
-of it. The model is not in this repository; each user imports their own copy
-with `echan import`. Copying, redistributing, modifying, or using the model or
-artwork, commercially or not, requires written permission from the rights
-holder. The app icons in assets/ and the README preview (docs/preview.webp) show
-her and fall under these terms too; they are in the repository only so the app
-and its README can show them.
+of it. The model is not in this repository; users may install the official
+release asset with `echan fetch` (or import their own copy with `echan import`)
+for personal, non-commercial use on their own machine only. Copying,
+redistributing, modifying, or using the model or artwork commercially or beyond
+personal local use requires written permission from the rights holder. The app
+icons in assets/ and the README preview (docs/preview.webp) show her and fall
+under these terms too; they are in the repository only so the app and its
+README can show them.
 
 Original character design
 Rights holder of the original design: ZipZipPipe

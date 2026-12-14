@@ -13,6 +13,83 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+const MAX_PROCESS_STDOUT = 1024 * 1024;
+
+/**
+ * Throws unless [raw] is an http(s) loopback URL.
+ * @param {string} raw
+ */
+export function assertLoopbackUrl(raw) {
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`invalid local tagger URL: ${raw}`);
+  }
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    !LOOPBACK_HOSTS.has(parsed.hostname)
+  ) {
+    throw new Error(`local tagger URL must point to loopback, got ${raw}`);
+  }
+}
+
+const CMD_META_RE = /([()[\]%!^"<>&|;, *?])/g;
+/** @param {string} s */
+const escapeCmdMeta = (s) => s.replace(CMD_META_RE, '^$1');
+
+/**
+ * Quotes a single argument for `cmd.exe /d /s /c` invoking a `.cmd`/`.bat` shim
+ * with `windowsVerbatimArguments: true` (cross-spawn double-escape rules).
+ * Rejects CR/LF/NUL, which cannot be safely represented on a Windows command line.
+ * @param {string} arg
+ */
+export function quoteCmdArg(arg) {
+  const str = String(arg);
+  if (/[\r\n\0]/.test(str)) throw new Error('command argument contains control characters');
+  // MSVC CommandLineToArgvW rules: double backslashes before quotes and at string end.
+  const quoted = `"${str.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, '$1$1')}"`;
+  // Escape cmd.exe metacharacters twice: once for cmd.exe /c, once for the .cmd batch's %*.
+  return escapeCmdMeta(escapeCmdMeta(quoted));
+}
+
+/**
+ * Formats the `/c` command string for `cmd.exe /d /s /c` invoking a `.cmd`/`.bat` shim.
+ * @param {string} bin @param {string[]} args
+ */
+export function buildCmdShimCommand(bin, args) {
+  if (/[\r\n\0]/.test(bin)) throw new Error('command path contains control characters');
+  return `"${[escapeCmdMeta(bin), ...args.map(quoteCmdArg)].join(' ')}"`;
+}
+
+/**
+ * On Windows, resolve a bare command name along PATH + PATHEXT to detect `.cmd`/`.bat` shims
+ * (which need `cmd.exe /d /s /c` with explicit quoting, while `.exe` stays shell-free).
+ * @param {string} cmd @param {NodeJS.ProcessEnv} [env]
+ */
+function resolveWindowsBinary(cmd, env = process.env) {
+  if (process.platform !== 'win32') return { bin: cmd, cmdShim: false };
+  if (/\.(cmd|bat)$/i.test(cmd)) return { bin: cmd, cmdShim: true };
+  if (path.isAbsolute(cmd) || /[\\/]/.test(cmd) || /\.exe$/i.test(cmd)) {
+    return { bin: cmd, cmdShim: false };
+  }
+  const dirs = String(env.PATH ?? env.Path ?? '')
+    .split(path.delimiter)
+    .map((d) => d.trim().replace(/^"(.*)"$/, '$1'))
+    .filter(Boolean);
+  const exts = String(env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM')
+    .split(';')
+    .filter(Boolean);
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const full = path.join(dir, cmd + ext);
+      if (fs.existsSync(full)) return { bin: full, cmdShim: /\.(cmd|bat)$/i.test(ext) };
+    }
+  }
+  return { bin: cmd, cmdShim: false };
+}
+
 /** Keychain service name of the TypeSafe key on macOS. */
 export const KEYCHAIN_SERVICE = 'typesafe-api-key';
 
@@ -248,6 +325,8 @@ export function agentCommand(harness, style) {
         'gpt-6-luna',
         '-c',
         'model_reasoning_effort="low"',
+        '-c',
+        'mcp_servers={}',
         '--ephemeral',
         '--skip-git-repo-check',
         '--sandbox',
@@ -277,26 +356,110 @@ export function agentCommand(harness, style) {
   ];
 }
 
+/**
+ * Terminates a child process (and its entire process tree on Windows so `.cmd` shim
+ * grandchildren cannot hold stdout open past timeout or stdout cap).
+ * @param {import('node:child_process').ChildProcess} child
+ */
+function terminateChild(child) {
+  if (process.platform === 'win32' && child.pid) {
+    try {
+      const killer = spawnChild('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.on('error', () => {
+        try {
+          child.kill();
+        } catch {
+          // already exited
+        }
+      });
+      return;
+    } catch {
+      // fall through to direct kill
+    }
+  }
+  try {
+    child.kill();
+  } catch {
+    // already exited
+  }
+}
+
 /** @type {Run} */
 export const runProcess = (cmd, args, { input, env, cwd, timeoutMs }) =>
   new Promise((resolve) => {
-    const child = spawnChild(cmd, args, {
-      cwd,
-      env,
-      stdio: ['pipe', 'pipe', 'ignore'],
-      windowsHide: true,
-    });
-    let stdout = '';
-    const timer = setTimeout(() => child.kill(), timeoutMs);
-    child.stdout.on('data', (chunk) => (stdout += chunk));
-    child.on('error', () => {
-      clearTimeout(timer);
+    const resolved = resolveWindowsBinary(cmd, env);
+    let child;
+    try {
+      if (resolved.cmdShim) {
+        const comspec = env.ComSpec ?? env.COMSPEC ?? 'cmd.exe';
+        const line = buildCmdShimCommand(resolved.bin, args);
+        child = spawnChild(comspec, ['/d', '/s', '/c', line], {
+          cwd,
+          env,
+          stdio: ['pipe', 'pipe', 'ignore'],
+          windowsHide: true,
+          windowsVerbatimArguments: true,
+        });
+      } else {
+        child = spawnChild(resolved.bin, args, {
+          cwd,
+          env,
+          stdio: ['pipe', 'pipe', 'ignore'],
+          windowsHide: true,
+        });
+      }
+    } catch {
       resolve({ code: null, stdout: '' });
-    });
-    child.on('close', (code) => {
+      return;
+    }
+    /** @type {Buffer[]} */
+    const chunks = [];
+    let bytes = 0;
+    let settled = false;
+    let aborted = false;
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let abortTimer;
+    const finish = (/** @type {number | null} */ code) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      resolve({ code, stdout });
+      if (abortTimer) clearTimeout(abortTimer);
+      resolve({
+        code: aborted ? null : code,
+        stdout: aborted ? '' : Buffer.concat(chunks).toString('utf8'),
+      });
+    };
+    const abort = () => {
+      if (aborted) return;
+      aborted = true;
+      terminateChild(child);
+      abortTimer = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stdin?.destroy();
+        finish(null);
+      }, 1000);
+      abortTimer.unref?.();
+    };
+    const timer = setTimeout(abort, timeoutMs);
+    child.stdout.on('data', (chunk) => {
+      if (aborted) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buf.length;
+      if (bytes > MAX_PROCESS_STDOUT) {
+        abort();
+        return;
+      }
+      chunks.push(buf);
     });
+    child.stdin.on('error', () => {});
+    child.on('error', () => {
+      aborted = true;
+      finish(null);
+    });
+    child.on('close', (code) => finish(code));
     child.stdin.end(input);
   });
 
@@ -392,6 +555,7 @@ export async function postJson(fetchImpl, url, body, headers, timeoutMs) {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify(body),
+      redirect: 'error',
       signal: controller.signal,
     });
     if (!res.ok) throw new Error(`HTTP ${res.status} from ${new URL(url).host}`);
@@ -430,7 +594,9 @@ export async function pickTags(requests, config, deps) {
   /** @param {(string | null | undefined)[]} picks */
   const merge = (picks) =>
     requests.map((line, i) =>
-      picks[i] && picks[i] in style.tags ? picks[i] : rulesTag(line, style)
+      typeof picks[i] === 'string' && Object.hasOwn(style.tags, picks[i])
+        ? picks[i]
+        : rulesTag(line, style)
     );
   try {
     if (tagger === 'jev') {
@@ -457,6 +623,7 @@ export async function pickTags(requests, config, deps) {
     }
     if (tagger === 'local') {
       const url = config.tagger?.local?.url ?? 'http://127.0.0.1:8198';
+      assertLoopbackUrl(url);
       const word = (/** @type {string} */ tag) =>
         describeTag(style.tags[tag])
           .replace(/^covers /, '')

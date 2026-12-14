@@ -1,6 +1,20 @@
+import { spawn } from 'node:child_process';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { dataDir, modelDir, socketPath, statePath, userMotionsPath } from '../src/shared/paths.js';
+import {
+  authTokenPath,
+  dataDir,
+  ensureAuthToken,
+  modelDir,
+  readAuthToken,
+  socketPath,
+  statePath,
+  userMotionsPath,
+  validAuthToken,
+} from '../src/shared/paths.js';
+import { fresh } from './support.js';
 
 const home = '/home/u';
 
@@ -49,10 +63,65 @@ describe('socketPath', () => {
     const b = socketPath({ env: { USERNAME: 'u', ECHAN_HOME: '/b' }, platform: 'win32' });
     expect(a).toMatch(/^\\\\\.\\pipe\\echan-u-[0-9a-f]+$/);
     expect(a).not.toBe(b);
+    const token = 'a'.repeat(64);
+    expect(socketPath({ env: { USERNAME: 'u' }, platform: 'win32', token })).toBe(
+      `\\\\.\\pipe\\echan-u-${'a'.repeat(12)}`
+    );
   });
 
   it('defaults to the running process', () => {
     expect(socketPath()).toMatch(/echan/);
+  });
+});
+
+describe('auth token', () => {
+  it('creates, reads, and validates a 256-bit hex token in the data folder', () => {
+    const dir = fresh();
+    expect(readAuthToken(dir)).toBeNull();
+    const token = ensureAuthToken(dir);
+    expect(token).toMatch(/^[0-9a-f]{64}$/);
+    expect(ensureAuthToken(dir)).toBe(token);
+    expect(readAuthToken(dir)).toBe(token);
+    expect(readFileSync(authTokenPath({ env: { ECHAN_HOME: dir } }), 'utf8')).toBe(token);
+    expect(validAuthToken(`Bearer ${token}`, token)).toBe(true);
+    expect(validAuthToken(`Bearer ${'0'.repeat(64)}`, token)).toBe(false);
+    expect(validAuthToken('Basic abc', token)).toBe(false);
+    expect(validAuthToken(undefined, token)).toBe(false);
+  });
+
+  it('recovers a corrupt auth.token atomically without leaving temp files', () => {
+    const dir = fresh();
+    writeFileSync(path.join(dir, 'auth.token'), 'not-a-valid-token');
+    const token = ensureAuthToken(dir);
+    expect(token).toMatch(/^[0-9a-f]{64}$/);
+    expect(readAuthToken(dir)).toBe(token);
+    expect(readdirSync(dir)).toEqual(['auth.token']);
+  });
+
+  it('converges on one token across concurrent processes on cold start', async () => {
+    const dir = fresh();
+    const modUrl = pathToFileURL(path.resolve('src/shared/paths.js')).href;
+    const code = `import { ensureAuthToken } from ${JSON.stringify(modUrl)}; process.stdout.write(ensureAuthToken(${JSON.stringify(dir)}));`;
+    const runOne = () =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ['--input-type=module', '-e', code], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        });
+        let out = '';
+        let err = '';
+        child.stdout.on('data', (d) => (out += d));
+        child.stderr.on('data', (d) => (err += d));
+        child.on('error', reject);
+        child.on('close', (status) =>
+          status === 0 ? resolve(out.trim()) : reject(new Error(err || `exit ${status}`))
+        );
+      });
+    const tokens = await Promise.all(Array.from({ length: 8 }, runOne));
+    expect(new Set(tokens).size).toBe(1);
+    expect(tokens[0]).toMatch(/^[0-9a-f]{64}$/);
+    expect(readAuthToken(dir)).toBe(tokens[0]);
+    expect(readdirSync(dir)).toEqual(['auth.token']);
   });
 });
 
