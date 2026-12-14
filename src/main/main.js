@@ -1,0 +1,588 @@
+// Electron main process: the transparent, always-on-top avatar window, its tray menu, mouse and
+// drag handling, cursor gaze, persistence, and the control server that forwards commands to the
+// renderer (where the mixer runs).
+import { spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  BrowserWindow,
+  Menu,
+  Tray,
+  app,
+  dialog,
+  ipcMain,
+  nativeImage,
+  protocol,
+  screen,
+  session,
+  shell,
+} from 'electron';
+import { resolveAsset } from '../shared/assets.js';
+import { clampScale, gazeFromCursor, placeWindow, resizeAnchored } from '../shared/geometry.js';
+import { MotionError } from '../shared/motions.js';
+import {
+  dataDir,
+  modelDir,
+  settingsPath,
+  socketPath,
+  statePath,
+  userMotionsPath,
+} from '../shared/paths.js';
+import { loadSwitches, setSwitch } from '../shared/settings.js';
+import { debounce, loadJson, saveJson, saveUserCue } from '../shared/store.js';
+import { relayAudio } from './relay.js';
+import { startControlServer } from './server.js';
+import { readCatalog, voiceChoices } from './voices.js';
+import { loadConfig } from '../voice/config.js';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SRC_DIR = path.join(HERE, '..');
+const REPO_DIR = path.join(SRC_DIR, '..');
+const PRELOAD = path.join(SRC_DIR, 'preload', 'preload.cjs');
+const E2E = process.env.ECHAN_E2E === '1';
+// Test instances render but show no window, Dock, or tray icon, so an e2e run never puts extra
+// E-chans next to the real one; ECHAN_E2E_SHOW=1 shows them for debugging.
+const HIDDEN = E2E && process.env.ECHAN_E2E_SHOW !== '1';
+// A menu-bar app on macOS. Hide the Dock tile now, before ready: hidden later, every launch
+// (each e2e test is one) flashes a tile in the Dock first.
+const NO_DOCK = process.platform === 'darwin' && (!E2E || HIDDEN);
+if (NO_DOCK) app.dock?.hide();
+const ASSETS = path.join(REPO_DIR, 'assets');
+/** The app icon (window and dock): her default-outfit silhouette (see LICENSE for its terms). */
+const APP_ICON = path.join(ASSETS, 'icon.png');
+// macOS tints a template image to fit the menu bar (trayTemplate@2x.png is picked up for Retina).
+const trayIcon = nativeImage.createFromPath(
+  path.join(ASSETS, process.platform === 'darwin' ? 'trayTemplate.png' : 'tray.png')
+);
+if (process.platform === 'darwin') trayIcon.setTemplateImage(true);
+const MODEL_DIR = process.env.ECHAN_MODEL || modelDir();
+const VERSION = JSON.parse(readFileSync(path.join(REPO_DIR, 'package.json'), 'utf8')).version;
+
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'echan', privileges: { standard: true, secure: true, supportFetchAPI: true } },
+]);
+app.setPath('userData', dataDir());
+// She needs no network: no name resolves, and only echan: URLs load (see start()).
+app.commandLine.appendSwitch('host-resolver-rules', 'MAP * ~NOTFOUND');
+
+/**
+ * @typedef {{
+ *   window?: { x: number, y: number }, scale: number, locked: boolean, clickThrough: boolean,
+ *   avatar: { state?: Record<string, string>, ui?: Record<string, boolean> }
+ * }} Store
+ */
+
+/** @type {Store} */
+const store = {
+  scale: 1,
+  locked: false,
+  clickThrough: false,
+  avatar: {},
+  ...loadJson(statePath(), {}),
+};
+store.scale = clampScale(store.scale);
+const persist = debounce(() => saveJson(statePath(), store), 500);
+
+/** @type {BrowserWindow | null} */
+let win = null;
+/** @type {Tray | null} */
+let tray = null;
+/** What the renderer last reported, mirrored for the tray menu. */
+let avatar = {
+  state: {},
+  ui: { bubble: true, hooks: true, mute: false },
+  options: /** @type {Record<string, string[]>} */ ({}),
+};
+/** @type {(info: { ok: boolean, error?: string }) => void} */
+let markReady = () => {};
+const ready = new Promise((resolve) => (markReady = resolve));
+const READY_TIMEOUT_MS = 20000;
+
+/** The renderer's load result, or a failure when it never reports. */
+async function loaded() {
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timer;
+  const late = new Promise((resolve) => {
+    timer = setTimeout(
+      () => resolve({ ok: false, error: `no answer within ${READY_TIMEOUT_MS / 1000} s` }),
+      READY_TIMEOUT_MS
+    );
+  });
+  const info = /** @type {{ ok: boolean, error?: string }} */ (await Promise.race([ready, late]));
+  clearTimeout(timer);
+  return info;
+}
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  // Any failure while starting (no control socket, no window) ends the app with a visible error
+  // instead of leaving an avatar nobody can control.
+  app
+    .whenReady()
+    .then(start)
+    .catch((error) => {
+      console.error('E-chan could not start:', error);
+      if (!E2E) dialog.showErrorBox('E-chan could not start', String(error?.message ?? error));
+      app.exit(1);
+    });
+}
+
+// ---- renderer bridge ----
+
+let nextId = 1;
+/** @type {Map<number, { resolve: (v: any) => void, reject: (e: Error) => void, timer: NodeJS.Timeout }>} */
+const pending = new Map();
+
+/**
+ * Asks the renderer and waits for its answer.
+ * @param {string} kind @param {unknown} [payload] @param {number} [timeoutMs]
+ * @returns {Promise<any>}
+ */
+async function ask(kind, payload, timeoutMs = 3000) {
+  const info = await loaded();
+  if (!info.ok)
+    throw new Error(`the avatar did not load: ${info.error}. Fix: echan import <Echan.html>`);
+  if (!win || win.isDestroyed()) throw new Error('the avatar window is closed');
+  const target = win;
+  return new Promise((resolve, reject) => {
+    const id = nextId++;
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error(`the avatar did not answer "${kind}" within ${timeoutMs} ms`));
+    }, timeoutMs);
+    pending.set(id, { resolve, reject, timer });
+    target.webContents.send('avatar:request', { id, kind, payload });
+  });
+}
+
+/**
+ * Asks the renderer and turns its refusal into an error, so the server never sends a failed
+ * answer as a success.
+ * @param {string} kind @param {unknown} [payload]
+ */
+async function answer(kind, payload) {
+  const result = await ask(kind, payload);
+  if (!result?.ok) throw new MotionError(String(result?.error ?? `${kind} failed`), result?.fix);
+  return result;
+}
+
+/** Only the avatar window may talk to main. @param {Electron.IpcMainEvent | Electron.IpcMainInvokeEvent} event */
+const fromAvatar = (event) => win !== null && event.sender === win.webContents;
+
+ipcMain.on('avatar:reply', (event, msg) => {
+  if (!fromAvatar(event)) return;
+  const entry = pending.get(msg?.id);
+  if (!entry) return;
+  pending.delete(msg.id);
+  clearTimeout(entry.timer);
+  entry.resolve(msg.result);
+});
+ipcMain.on('avatar:ready', (event, info) => {
+  if (fromAvatar(event)) markReady({ ok: info?.ok === true, error: String(info?.error ?? '') });
+});
+ipcMain.handle('avatar:config', (event) => {
+  if (!fromAvatar(event)) return null;
+  const own = path.join(MODEL_DIR, 'motions.json');
+  return {
+    motions: loadJson(existsSync(own) ? own : path.join(REPO_DIR, 'motions.json'), null),
+    ownMotions: existsSync(own),
+    userMotions: loadJson(userMotionsPath(), null),
+    saved: store.avatar,
+    e2e: E2E,
+  };
+});
+ipcMain.on('avatar:changed', (event, info) => {
+  if (!fromAvatar(event) || typeof info !== 'object' || info === null) return;
+  avatar = { ...avatar, ...info };
+  store.avatar = { state: avatar.state, ui: avatar.ui };
+  persist();
+  buildMenu();
+});
+ipcMain.on('avatar:define', (event, cue) => {
+  if (fromAvatar(event) && typeof cue?.name === 'string')
+    saveUserCue(userMotionsPath(), cue.name, cue.spec);
+});
+
+// ---- mouse, drag, scale ----
+
+let over = false;
+/** @type {NodeJS.Timeout | undefined} */
+let dragTimer;
+function updateMouse() {
+  win?.setIgnoreMouseEvents(store.clickThrough || !over, { forward: true });
+}
+ipcMain.on('pointer:over', (event, value) => {
+  if (!fromAvatar(event)) return;
+  over = value === true;
+  updateMouse();
+});
+ipcMain.on('drag:start', (event) => {
+  if (!fromAvatar(event) || !win || store.locked) return;
+  const start = screen.getCursorScreenPoint();
+  const [x, y] = win.getPosition();
+  clearInterval(dragTimer);
+  dragTimer = setInterval(() => {
+    const p = screen.getCursorScreenPoint();
+    win?.setPosition(x + p.x - start.x, y + p.y - start.y);
+  }, 16);
+});
+ipcMain.on('drag:end', (event) => {
+  if (!fromAvatar(event) || !win) return;
+  clearInterval(dragTimer);
+  dragTimer = undefined;
+  const [x, y] = win.getPosition();
+  store.window = { x, y };
+  persist();
+});
+ipcMain.on('window:scale', (event, direction) => {
+  if (fromAvatar(event) && typeof direction === 'number')
+    setScale(store.scale + 0.1 * Math.sign(direction));
+});
+ipcMain.on('window:menu', (event) => {
+  if (fromAvatar(event)) Menu.buildFromTemplate(menuTemplate()).popup();
+});
+
+/** @param {number} scale */
+function setScale(scale) {
+  if (!win) return;
+  store.scale = clampScale(scale);
+  win.setBounds(resizeAnchored(win.getBounds(), store.scale));
+  const [x, y] = win.getPosition();
+  store.window = { x, y };
+  persist();
+  buildMenu();
+}
+
+// ---- tray ----
+
+/** Sends a command as if from the CLI, for tray items. @param {unknown} command */
+function send(command) {
+  ask('command', command).catch((error) => console.error('tray command failed:', error.message));
+}
+
+/** @returns {Electron.MenuItemConstructorOptions[]} */
+function menuTemplate() {
+  const ui = avatar.ui;
+  const outfits = avatar.options.outfit ?? [];
+  const voice = loadSwitches(settingsPath()).voice;
+  return [
+    {
+      label: 'Voice',
+      type: 'checkbox',
+      checked: voice,
+      enabled: !voiceBusy,
+      click: () => runVoice([voice ? 'off' : 'on']),
+    },
+    ...voiceSubmenu('Voice model', 'model', voiceMenu.models),
+    ...voiceSubmenu('Speaking voice', 'voice', voiceMenu.voices),
+    {
+      label: win?.isVisible() ? 'Hide E-chan' : 'Show E-chan',
+      click: () => {
+        if (win?.isVisible()) win.hide();
+        else win?.showInactive();
+        buildMenu();
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'Dialogue box',
+      type: 'checkbox',
+      checked: ui.bubble,
+      click: () => send({ op: 'ui', bubble: !ui.bubble }),
+    },
+    {
+      label: 'Hook reactions',
+      type: 'checkbox',
+      checked: ui.hooks,
+      click: () => send({ op: 'ui', hooks: !ui.hooks }),
+    },
+    {
+      label: 'Mute',
+      type: 'checkbox',
+      checked: ui.mute,
+      click: () => send({ op: 'ui', mute: !ui.mute }),
+    },
+    {
+      label: 'Outfit',
+      enabled: outfits.length > 0,
+      submenu: outfits.map((o) => ({
+        label: o,
+        type: 'radio',
+        checked: /** @type {Record<string, string>} */ (avatar.state).outfit === o,
+        click: () => send({ state: { outfit: o } }),
+      })),
+    },
+    {
+      label: 'Size',
+      submenu: [0.5, 0.75, 1, 1.25, 1.5, 2].map((s) => ({
+        label: `${Math.round(s * 100)}%`,
+        type: 'radio',
+        checked: Math.abs(store.scale - s) < 0.01,
+        click: () => setScale(s),
+      })),
+    },
+    { type: 'separator' },
+    {
+      label: 'Lock position',
+      type: 'checkbox',
+      checked: store.locked,
+      click: () => {
+        store.locked = !store.locked;
+        persist();
+      },
+    },
+    {
+      label: 'Always click through',
+      type: 'checkbox',
+      checked: store.clickThrough,
+      click: () => {
+        store.clickThrough = !store.clickThrough;
+        updateMouse();
+        persist();
+      },
+    },
+    {
+      label: 'Reset position',
+      click: () => {
+        delete store.window;
+        const primary = screen.getPrimaryDisplay().workArea;
+        win?.setBounds(placeWindow(undefined, [primary], primary, store.scale));
+        persist();
+      },
+    },
+    { label: 'Open data folder', click: () => shell.openPath(dataDir()) },
+    { type: 'separator' },
+    {
+      // Quitting from the tray turns the avatar off, so the daemon does not start her again.
+      label: 'Quit E-chan',
+      click: () => {
+        setSwitch(settingsPath(), 'avatar', false);
+        app.quit();
+      },
+    },
+  ];
+}
+
+const VOICE_DIR = process.env.ECHAN_VOICE_DIR ?? path.join(SRC_DIR, 'voice');
+/** @type {ReturnType<typeof voiceChoices>} */
+let voiceMenu = { models: [], voices: [] };
+let voiceBusy = false;
+
+/** Rereads the voice config and which models are on this machine, then rebuilds the menu. */
+async function refreshVoices() {
+  try {
+    const config = loadConfig(VOICE_DIR);
+    const catalog = await readCatalog(config.speech);
+    voiceMenu = voiceChoices({ config, catalog, voiceDir: VOICE_DIR, exists: existsSync });
+  } catch (error) {
+    console.error('voice menu:', /** @type {Error} */ (error).message);
+  }
+  buildMenu();
+}
+
+/**
+ * A radio submenu that switches with `echan voice <command> <name>`; none when nothing to pick.
+ * @param {string} label @param {'model' | 'voice'} command
+ * @param {{ name: string, active: boolean }[]} choices
+ * @returns {Electron.MenuItemConstructorOptions[]}
+ */
+function voiceSubmenu(label, command, choices) {
+  if (choices.length === 0) return [];
+  return [
+    {
+      label,
+      enabled: !voiceBusy,
+      submenu: choices.map((c) => ({
+        label: c.name,
+        type: 'radio',
+        checked: c.active,
+        click: () => c.active || runVoice([command, c.name]),
+      })),
+    },
+  ];
+}
+
+/**
+ * Runs `echan voice <args>` (switch, engine, model, or voice) with Electron as Node; the voice
+ * items stay disabled until it ends, since a switch restarts the engine.
+ * @param {string[]} args
+ */
+function runVoice(args) {
+  voiceBusy = true;
+  buildMenu();
+  const child = spawn(
+    process.execPath,
+    [path.join(REPO_DIR, 'cli', 'echan.js'), 'voice', ...args],
+    {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      stdio: 'ignore',
+      windowsHide: true,
+    }
+  );
+  const done = () => {
+    voiceBusy = false;
+    refreshVoices();
+  };
+  child.once('error', done);
+  child.once('close', done);
+}
+
+function buildMenu() {
+  tray?.setContextMenu(Menu.buildFromTemplate(menuTemplate()));
+}
+// The e2e suite reads and clicks the tray items here (a native tray menu cannot be driven).
+if (E2E) {
+  Object.assign(globalThis, {
+    __echanTray: menuTemplate,
+    __echanTrayIcon: () => ({
+      empty: trayIcon.isEmpty(),
+      template: trayIcon.isTemplateImage(),
+      size: trayIcon.getSize(),
+    }),
+  });
+}
+
+// ---- start ----
+
+async function start() {
+  const roots = { srcDir: SRC_DIR, modelDir: MODEL_DIR };
+  protocol.handle('echan', async (request) => {
+    const asset = resolveAsset(request.url, roots);
+    if (!asset) return new Response('Not found', { status: 404 });
+    try {
+      return new Response(await readFile(asset.file), { headers: { 'content-type': asset.type } });
+    } catch {
+      return new Response('Not found', { status: 404 });
+    }
+  });
+  // The avatar needs no camera, microphone, notifications, or other permissions.
+  session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) =>
+    callback(false)
+  );
+  session.defaultSession.setPermissionCheckHandler(() => false);
+  session.defaultSession.setDevicePermissionHandler(() => false);
+  session.defaultSession.webRequest.onBeforeRequest((details, callback) =>
+    callback({ cancel: !/^(echan|devtools|data|blob):/.test(details.url) })
+  );
+  if (!NO_DOCK) app.dock?.setIcon(APP_ICON);
+
+  const displays = screen.getAllDisplays().map((d) => d.workArea);
+  const bounds = placeWindow(
+    store.window,
+    displays,
+    screen.getPrimaryDisplay().workArea,
+    store.scale
+  );
+  win = new BrowserWindow({
+    ...bounds,
+    icon: APP_ICON,
+    transparent: true,
+    backgroundColor: '#00000000',
+    frame: false,
+    hasShadow: false,
+    resizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    webPreferences: {
+      preload: PRELOAD,
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+  win.setAlwaysOnTop(true, 'floating');
+  // Without skipTransformProcessType, macOS turns the app back into a Dock app.
+  win.setVisibleOnAllWorkspaces(true, { skipTransformProcessType: true });
+  win.webContents.on('will-navigate', (event) => event.preventDefault());
+  // No WebRTC route around the network block.
+  win.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  if (HIDDEN) win.setOpacity(0); // the suite still reads her pixels
+  win.once('ready-to-show', () => (E2E ? win?.showInactive() : win?.show()));
+  win.on('closed', () => (win = null));
+  updateMouse();
+  win.loadURL('echan://app/renderer/index.html' + (E2E ? '?e2e=1' : ''));
+
+  tray = new Tray(HIDDEN ? nativeImage.createEmpty() : trayIcon);
+  tray.setToolTip('E-chan');
+  buildMenu();
+  refreshVoices();
+
+  // Cursor gaze: where the mouse is relative to her face, anywhere on the screen.
+  /** @type {[number, number]} */
+  let lastGaze = [0, 0];
+  setInterval(() => {
+    if (!win || !win.isVisible()) return;
+    const p = screen.getCursorScreenPoint();
+    const gaze = gazeFromCursor(p, win.getBounds(), screen.getDisplayNearestPoint(p).bounds);
+    if (gaze[0] !== lastGaze[0] || gaze[1] !== lastGaze[1]) {
+      lastGaze = gaze;
+      win.webContents.send('cursor', gaze);
+    }
+  }, 33).unref();
+
+  const server = await startControlServer({
+    socketPath: socketPath(),
+    handlers: {
+      health: async () => ({
+        ok: true,
+        version: VERSION,
+        pid: process.pid,
+        model: MODEL_DIR,
+      }),
+      rig: () => answer('rig'),
+      cues: () => answer('cues'),
+      state: async () => {
+        const result = await answer('state');
+        return {
+          ...result,
+          window: {
+            bounds: win?.getBounds(),
+            scale: store.scale,
+            visible: win?.isVisible(),
+            locked: store.locked,
+            clickThrough: store.clickThrough,
+          },
+        };
+      },
+      snapshot: async (query) => {
+        const result = await answer('snapshot', { scale: Number(query.get('scale') ?? 1) });
+        return Buffer.from(String(result.png).replace(/^data:image\/png;base64,/, ''), 'base64');
+      },
+      command: (body) => answer('command', body),
+      chunk: (body) => answer('chunk', body),
+      quit: async () => {
+        setImmediate(() => app.quit());
+        return { ok: true };
+      },
+      audio: async (stream, query) => {
+        const info = await loaded();
+        if (!info.ok || !win || win.isDestroyed()) {
+          stream.resume();
+          throw new Error(`the avatar did not load: ${info.error ?? 'window closed'}`);
+        }
+        const target = win.webContents;
+        return relayAudio(stream, query, {
+          send: (msg) => {
+            if (!target.isDestroyed()) target.send('audio', msg);
+          },
+          waitEnd: (id, timeoutMs) => ask('audioEnd', { id }, timeoutMs),
+        });
+      },
+    },
+  });
+  app.on('before-quit', () => {
+    persist.flush();
+    server.close();
+  });
+  app.on('second-instance', () => win?.showInactive());
+}
+
+app.on('window-all-closed', () => app.quit());

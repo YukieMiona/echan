@@ -1,0 +1,214 @@
+# echan — E-chan voice and avatar for coding agents (design)
+
+How the pieces fit together. Usage is in the [README](../README.md); the app and its protocol in
+[avatar.md](avatar.md); the voice engine, models, and `src/voice/config.json` in
+[voice.md](voice.md).
+
+## 1. Goal
+
+One GitHub repository, `shino369/echan`, that gives a coding agent a voice and a body:
+
+- **Voice:** the agent's replies (and optional progress notes) spoken with Drama-3-Japanese or
+  Irodori-TTS on a local engine, with persona tags, spoken rewrites, and take checking.
+- **Avatar:** E-chan as a transparent, always-on-top Live2D desktop pet, with lip sync, a dialogue
+  box, hook reactions, and a cue protocol that small models can drive.
+- **Either or both:** voice and avatar switch on and off independently (§4).
+- **Two install paths:** clone the repo and run `echan install` for Claude Code, Codex, Antigravity
+  CLI (`agy`), or DeepSeek Harness (`dsh`); or add it as a kyoten plugin (§7).
+
+### Non-goals
+
+- npm publishing, `npx`, or a packaged (signed) `.app` / `.exe`. Users run from a clone.
+- A hosted service or any network access beyond the local engine and the agent CLIs the user
+  already uses (and GitHub, once, to fetch release assets).
+- Other avatars' formats. Bring-your-own means another live2d-from-image export (§8).
+
+## 2. Decisions
+
+- Name `echan` for the repo, the CLI, the kyoten plugin, and the skill.
+- Voice and avatar ship together; voice-only stays possible.
+- GitHub only: a local clone or the kyoten plugin; no npx, no marketplace submission.
+- Program MIT; the E-chan model is a personal-use release asset (all rights reserved, credit
+  ZipZipPipe; see LICENSE), and users can bring their own model.
+- Electron for the app: forwarded mouse events make click-through on transparent pixels possible,
+  and Chromium is the engine the PSD2Live WebGL player is tested on. Tauri was rejected (no event
+  forwarding, a second rendering engine to verify, a Rust toolchain).
+- A plain Node daemon between the hooks and the app (§3.1, §3.2).
+- `echan install` asks for the scope, global or one project, for every CLI that has both.
+- dsh uses the Claude Code hook entries through the user's own bridge; `install` only prints the
+  note.
+- At most one low-tier model call per reply (§4).
+
+## 3. Architecture
+
+```mermaid
+flowchart LR
+  subgraph CLIs["agent CLIs"]
+    C[Claude Code] & X[Codex] & A[agy] & D[dsh] & K[kyoten dispatcher]
+  end
+  CLIs -- "hook: event JSON on stdin" --> H["hooks/echan/hook.js<br/>(thin, < 100 ms, fail-open)"]
+  H -- "POST /v1/event (socket)" --> DM["echan daemon (Node)<br/>queue · reply shaping · tags<br/>synthesis · take check · cancel"]
+  DM -- "HTTP :8199" --> E["speech.cpp engine<br/>(echan voice on)"]
+  DM -- "voice only: PCM" --> F[ffplay]
+  DM -- "avatar on: PCM + timed lines + cues<br/>(one stream)" --> APP["echan app (Electron)<br/>Live2D · lip sync · bubble · tray"]
+  AG[agent via skill] -- "echan cue / params / …" --> APP
+```
+
+### 3.1 Why a daemon
+
+Without a long-lived process, every reply needs its own detached speaker, overlapping replies need
+generation files and PID files to fence each other (on Windows, PIDs verified through PowerShell
+CIM before a kill), and the app needs extra per-sentence processes to line text up with audio. One
+long-lived process removes all of that:
+
+- A new reply cancels the current one inside the queue: no PID files, no kill, no generation token.
+- Audio, sentence text, and tags leave the daemon in one stream with sample offsets, so the bubble
+  and the face are aligned by construction.
+- Tagger, Jev, and writer warm state (HTTP keep-alive, local llama-server handles) is reused.
+
+The hook starts the daemon (detached) when it is not running and voice or avatar is enabled; the
+daemon exits after 30 min idle. `echan daemon status` shows it.
+
+### 3.2 Why the daemon is plain Node, not Electron
+
+Voice-only users get a Node plus ffplay footprint (about 50 MB), not Electron's (150 MB+). The
+Electron app stays a display and audio client with its own control socket. The daemon starts it
+(the `electron` binary in `node_modules`) when `avatar` is on, and when the app quits it switches
+to the ffplay sink. Rejected alternative: Electron as the only process with a hidden window for
+audio; simpler wiring, but voice-only would always carry Electron, and the app's crash would take
+voice with it.
+
+### 3.3 Processes and sockets
+
+| Process        | Socket (macOS / Linux; Windows named pipe)       | Clients                             |
+| -------------- | ------------------------------------------------ | ----------------------------------- |
+| daemon         | `<data>/daemon.sock` · `\\.\pipe\echan-<user>-d` | hook, `echan` CLI                   |
+| app (optional) | `<data>/control.sock` · `\\.\pipe\echan-<user>`  | daemon (audio), `echan` CLI, agents |
+| engine         | `127.0.0.1:8199` (speech.cpp's own server)       | daemon                              |
+
+`<data>` is the per-user data folder (`~/Library/Application Support/echan`, `%APPDATA%\echan`,
+`$XDG_CONFIG_HOME/echan`, or `ECHAN_HOME`). Both sockets share the same hardening (0700 folder,
+umask 177, schema-checked JSON, limits; avatar.md §7).
+
+## 4. Modes
+
+Two switches, `voice` and `avatar`, in `<data>/config.json`, also in the tray and the CLI
+(`echan voice on|off`, `echan avatar on|off`). What each of the four combinations does is the
+README's "Voice and avatar" table.
+
+- `echan voice on` also starts the engine; `off` stops it. With voice on and the engine down, the
+  daemon starts it itself before the reply (at most once a minute after a failure; the bubble
+  covers the gap).
+- The tray also switches the voice model and the voice (`echan voice model|voice <name>`),
+  listing only presets already downloaded (`speech models --json`) and voices with a file for
+  the current model's codec, so a click never starts a large download.
+- `echan avatar on` starts the app; quitting the app from the tray sets `avatar` off, so the
+  next reply falls back to ffplay with no setting to change.
+- Mute in the tray keeps lip sync and the bubble; it only silences output.
+- One low-tier model call per long reply at most: the writer (`spoken.writer`: Haiku, Luna,
+  Hydrogen, or a local model) returns tagged lines, spoken with voice on and shown as one or two
+  bubble lines with voice off. Each line's voice tag picks its cue through `motions.json` `tags`.
+  Short replies skip the call (Jev or rules).
+
+## 5. Events (the hook contract)
+
+The hook stays thin. It sends the daemon an envelope with the CLI's payload trimmed to what the
+daemon reads (`raw` slimmed), plus the harness and event the installer put on its command line:
+
+```json
+{ "harness": "codex", "event": "stop", "payload": { … } }
+```
+
+- kyoten's dispatcher payload (`{event, harness, session, raw}`) passes as is, so the same
+  `hook.js` serves both install paths.
+- The daemon (`src/daemon/events.js`) maps each CLI's own hook names to `stop`, `post_tool`, or
+  `pre_tool`, reads the reply (or the transcript), and redacts secrets before any text reaches a
+  model, the engine, or the app.
+- The `prompt` event never reaches the daemon. While the avatar is on, the hook answers it with a
+  one-line reminder of her cue names, state options, and commands, read from her motion set (only
+  plain one-word names, each list capped, since a downloaded model's `motions.json` must not be
+  able to slip instructions into the agent's context). Installed directly, the hook prints it in
+  the CLI's own format (`UserPromptSubmit` context; agy: a turn's first `PreInvocation`); under
+  kyoten it answers `{"context": …}` and kyoten's dispatcher formats it.
+- The daemon decides everything else (modes, rate limits, the "busy" and "speaking" gates in the
+  avatar mixer).
+
+## 6. Repository layout
+
+```
+echan/
+  cli/echan.js            one CLI: install, voice, avatar, daemon, setup, fetch, import, cue, …
+  src/agents/             harness names, transcripts, redaction
+  src/voice/              say, speech, spoken, tag, config, engine control, voices/
+  src/daemon/             event queue, cancel, sinks (ffplay, app), idle exit
+  src/main/ src/preload/ src/renderer/   the Electron app
+  src/shared/             protocol, mixer, lipsync, chunks, paths, client, store
+  src/tools/              import-viewer (echan import)
+  hooks/echan/            hook.json (kyoten format), hook.js (thin), cli.js (kyoten plugin CLI)
+  skills/echan/           SKILL.md (avatar commands; voice needs no skill)
+  install/                claude, codex, agy, dsh targets and writers (§7.1)
+  assets.json             release asset name, version, SHA-256
+  motions.json            E-chan's motion set
+  test/ e2e/              unit (Vitest, 95 % floor) and Playwright e2e
+```
+
+## 7. Install paths
+
+Both paths need the clone (Electron, `node_modules`, the daemon); they differ only in who wires the
+hooks.
+
+### 7.1 Local clone
+
+`echan install` writes hook entries that run `node <clone>/hooks/echan/hook.js --harness <h>
+--event <e>`, backs up every file it touches, and recognizes its entries by that command, so
+`echan uninstall` removes exactly those (and a skill copy only with its `.echan-install` mark). It is idempotent and prints what each CLI still needs (Codex: trust via `/hooks`).
+The per-CLI files are in the README's Agent CLIs table and `install/targets.js`; the choices
+behind them:
+
+- Claude Code project scope writes `.claude/settings.local.json`, not the shared
+  `settings.json`, because the clone path is machine-specific.
+- Codex reads `hooks.json` from every config layer; project hooks also need the project trusted.
+- agy is offered at project scope only (`.agents/hooks.json`, verified live in kyoten) until its
+  user-level hook point is verified.
+- dsh is not written: it runs the Claude Code entries through the user's bridge.
+- Skills are copied, not linked, so a moved clone leaves no dangling link; re-running
+  `echan install` refreshes them.
+
+### 7.2 kyoten plugin
+
+- kyoten copies only `hooks/echan` and `skills/echan`. `pnpm plugin run echan setup --clone <dir>`
+  adopts or clones the full repo there and runs its setup, which records the clone path in
+  `<data>/install.json`; the copied hook and plugin CLI read it there, never from a socket answer.
+- `install` refuses to write CLI configs on this path (kyoten already wires them), so no CLI gets
+  the hook twice. Run from the clone in a kyoten workspace (a folder with `.kyoten/`), it warns
+  that the plugin is the way there (a direct install runs the hooks twice and, at project scope,
+  writes this machine's paths into kyoten's tracked hook files) and goes ahead only when the user
+  confirms or passes `--yes`.
+
+## 8. Assets
+
+- **E-chan model:** a release asset `echan-model-<version>.tar.gz` (PSD2Live runtime, rig,
+  `rig.json`, `web_ui.json`, LICENSE) under the personal-use terms in `LICENSE`. `assets.json` pins
+  name, size, and SHA-256; `echan fetch` downloads from the GitHub release and refuses a mismatch.
+- **Voices:** the E-chan voice files are Drama-3-Japanese / Irodori-TTS outputs and stay in the
+  repo (`src/voice/voices/`).
+- **Bring your own:** `echan import <viewer.html>` for a model; `echan voice import <audio>` for a
+  voice. A model without `motions.json` gets a minimal set (idle, one cue per expression).
+- **Engine:** the speech.cpp binary and weights, installed and checksummed by hand (voice.md §2).
+
+## 9. Configuration
+
+- `<data>/config.json` holds the two switches; `<data>/state.json` the window and avatar settings.
+- Voice tuning stays in `src/voice/config.json` (git-ignored) so `voice.js` and its relative voice
+  paths resolve inside the clone. `echan setup --voice-config <file>` copies an existing
+  kyoten-voice config there when there is none yet.
+
+## 10. Testing
+
+- Unit tests with a 95 % coverage floor across `src/`, `cli/`, `hooks/`, `install/`.
+- Daemon: queue, cancel-on-new-reply, idle exit, sink switching (app appears or quits mid-reply),
+  engine down, fail-open hook timing (< 100 ms with the daemon down).
+- Installers: each writer against fixture config files (add, re-add, uninstall, backup, foreign
+  entries untouched).
+- e2e: hook → daemon → fake engine → app (lip sync and bubble), and → ffplay sink (a fake player).
+- Manual: each CLI once, live; Windows 11 is still to be checked on a real machine.

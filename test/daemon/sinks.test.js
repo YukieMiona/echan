@@ -1,0 +1,205 @@
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { describe, expect, it, vi } from 'vitest';
+import { appSink, playerSink } from '../../src/daemon/sinks.js';
+
+/** A fake player process: records stdin, closes when stdin ends or on kill. */
+function fakeSpawn() {
+  /** @type {any[]} */
+  const procs = [];
+  const spawn = vi.fn((cmd, args) => {
+    const proc = /** @type {any} */ (new EventEmitter());
+    proc.cmd = cmd;
+    proc.args = args;
+    proc.bytes = 0;
+    proc.stdin = new PassThrough();
+    proc.stdin.on('data', (/** @type {Buffer} */ d) => (proc.bytes += d.length));
+    proc.stdin.on('finish', () => setImmediate(() => proc.emit('close', 0)));
+    proc.kill = vi.fn(() => proc.emit('close', null));
+    procs.push(proc);
+    return proc;
+  });
+  return { spawn: /** @type {any} */ (spawn), procs };
+}
+
+/** @param {number} ms @param {number} [rate] */
+const pcm = (ms, rate = 8000) => Buffer.alloc(Math.round((rate * ms) / 1000) * 2);
+
+describe('playerSink', () => {
+  it('starts ffplay on the first audio and drains it on finish', async () => {
+    const { spawn, procs } = fakeSpawn();
+    const sink = playerSink({ player: null, leadMs: 0 }, { spawn, log: () => {} });
+    sink.play(pcm(100), 8000);
+    sink.play(pcm(100), 8000);
+    expect(procs).toHaveLength(1);
+    expect(procs[0].cmd).toBe('ffplay');
+    expect(procs[0].args).toContain('8000');
+    await sink.finish();
+    // two sentences plus the drain silence
+    expect(procs[0].bytes).toBeGreaterThan(pcm(200).length);
+  });
+
+  it('uses the configured player with the rate filled in', () => {
+    const { spawn, procs } = fakeSpawn();
+    const sink = playerSink(
+      { player: ['aplay', '-r', '{rate}'], leadMs: 50 },
+      { spawn, log: () => {} }
+    );
+    sink.play(pcm(10, 16000), 16000);
+    expect([procs[0].cmd, ...procs[0].args]).toEqual(['aplay', '-r', '16000']);
+    sink.stop();
+  });
+
+  it('kills the player on stop and ignores audio after it', async () => {
+    const { spawn, procs } = fakeSpawn();
+    const sink = playerSink({ player: null, leadMs: 0 }, { spawn, log: () => {} });
+    sink.play(pcm(10), 8000);
+    sink.stop();
+    expect(procs[0].kill).toHaveBeenCalledOnce();
+    sink.play(pcm(10), 8000);
+    expect(procs).toHaveLength(1);
+    await sink.finish();
+  });
+
+  it('finishes at once when nothing was played', async () => {
+    const { spawn } = fakeSpawn();
+    const sink = playerSink({ player: null, leadMs: 0 }, { spawn, log: () => {} });
+    await sink.finish();
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it('logs player errors', () => {
+    const { spawn, procs } = fakeSpawn();
+    const log = vi.fn();
+    const sink = playerSink({ player: null, leadMs: 0 }, { spawn, log });
+    sink.play(pcm(10), 8000);
+    procs[0].emit('error', new Error('ENOENT ffplay'));
+    procs[0].stdin.emit('error', new Error('EPIPE'));
+    expect(log.mock.calls.map((c) => c[0])).toEqual([
+      'player: ENOENT ffplay',
+      'player input: EPIPE',
+    ]);
+    sink.stop();
+  });
+});
+
+/** A fake app: collects the audio stream and the chunk events. @param {{ audioStatus?: number, failAudio?: boolean }} [opts] */
+function fakeApp(opts = {}) {
+  /** @type {any[]} */
+  const chunks = [];
+  /** @type {any[]} */
+  const audio = [];
+  const request = vi.fn(async (/** @type {any} */ o) => {
+    if (o.path === '/v1/chunk') {
+      chunks.push(o.json);
+      return { status: 200, json: { ok: true } };
+    }
+    const entry = { path: o.path, bytes: 0, aborted: false };
+    audio.push(entry);
+    o.signal.addEventListener('abort', () => (entry.aborted = true));
+    if (opts.failAudio) throw new Error('E-chan is not running');
+    for await (const part of o.stream) entry.bytes += part.length;
+    return {
+      status: opts.audioStatus ?? 200,
+      json: opts.audioStatus ? { error: 'busy' } : { ok: true },
+    };
+  });
+  return { request: /** @type {any} */ (request), chunks, audio };
+}
+
+/** A fallback sink that records what it gets. */
+function recorder() {
+  return { play: vi.fn(), line: vi.fn(), finish: vi.fn(async () => {}), stop: vi.fn() };
+}
+
+describe('appSink', () => {
+  it('streams the audio and times each line to the sample its take starts at', async () => {
+    const app = fakeApp();
+    const sink = appSink({
+      socketPath: '/s',
+      log: () => {},
+      fallback: recorder,
+      request: app.request,
+    });
+    sink.line?.('[優しく]えらいね。');
+    sink.play(pcm(100), 8000);
+    sink.play(pcm(50), 8000); // the gap after the line
+    sink.line?.('次は？');
+    sink.play(pcm(100), 8000);
+    await sink.finish();
+    expect(app.audio).toHaveLength(1);
+    expect(app.audio[0].path).toMatch(/^\/v1\/audio\?rate=8000&generation=echan-\d+-\d+$/);
+    expect(app.audio[0].bytes).toBe(pcm(250).length);
+    const generation = new URLSearchParams(app.audio[0].path.split('?')[1]).get('generation');
+    expect(app.chunks).toEqual([
+      { generation, offset: 0, text: '[優しく]えらいね。' },
+      { generation, offset: 1200, text: '次は？' },
+    ]);
+  });
+
+  it('gives the rest to the fallback when the app is gone', async () => {
+    const app = fakeApp({ failAudio: true });
+    const log = vi.fn();
+    const backup = recorder();
+    const sink = appSink({ socketPath: '/s', log, fallback: () => backup, request: app.request });
+    sink.play(pcm(10), 8000);
+    await new Promise((r) => setImmediate(r));
+    sink.line?.('二つ目。');
+    sink.play(pcm(10), 8000);
+    expect(backup.line).toHaveBeenCalledWith('二つ目。');
+    expect(backup.play).toHaveBeenCalledOnce();
+    expect(log).toHaveBeenCalledWith('app audio: E-chan is not running; the player takes over');
+    await sink.finish();
+    expect(backup.finish).toHaveBeenCalledOnce();
+  });
+
+  it('falls back on a refusal or a rate change', async () => {
+    const refused = fakeApp({ audioStatus: 400 });
+    const log = vi.fn();
+    const sink = appSink({ socketPath: '/s', log, fallback: recorder, request: refused.request });
+    sink.play(pcm(10), 8000);
+    await sink.finish();
+    expect(log).toHaveBeenCalledWith('app audio: busy; the player takes over');
+    const app = fakeApp();
+    const backup = recorder();
+    const mixed = appSink({
+      socketPath: '/s',
+      log: () => {},
+      fallback: () => backup,
+      request: app.request,
+    });
+    mixed.play(pcm(10), 8000);
+    mixed.play(pcm(10), 16000);
+    expect(backup.play).toHaveBeenCalledWith(expect.any(Buffer), 16000);
+    mixed.stop();
+    expect(backup.stop).toHaveBeenCalledOnce();
+  });
+
+  it('aborts the stream on stop and ignores audio after it', async () => {
+    const app = fakeApp();
+    const sink = appSink({
+      socketPath: '/s',
+      log: () => {},
+      fallback: recorder,
+      request: app.request,
+    });
+    sink.play(pcm(10), 8000);
+    sink.stop();
+    expect(app.audio[0].aborted).toBe(true);
+    sink.play(pcm(10), 8000);
+    await sink.finish();
+    expect(app.audio).toHaveLength(1);
+  });
+
+  it('finishes at once when nothing was played', async () => {
+    const app = fakeApp();
+    const sink = appSink({
+      socketPath: '/s',
+      log: () => {},
+      fallback: recorder,
+      request: app.request,
+    });
+    await sink.finish();
+    expect(app.request).not.toHaveBeenCalled();
+  });
+});

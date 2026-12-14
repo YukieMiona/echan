@@ -1,0 +1,656 @@
+#!/usr/bin/env node
+// echan: the one client for the E-chan desktop app. Hooks, kyoten-voice, and agents all use it.
+import { spawn as nodeSpawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import path from 'node:path';
+import { NotRunningError, request } from '../src/shared/client.js';
+import {
+  daemonSocketPath,
+  installPath,
+  modelDir,
+  settingsPath,
+  socketPath,
+} from '../src/shared/paths.js';
+import { setSwitch } from '../src/shared/settings.js';
+import { startApp } from '../src/daemon/app.js';
+import { install, uninstall } from '../install/index.js';
+import { HARNESSES } from '../install/targets.js';
+import { recordClone, setup } from './setup.js';
+import { download, installModel, packModel, pinnedModel } from './assets.js';
+import { loadConfig } from '../src/voice/config.js';
+import { importViewer } from '../src/tools/import-viewer.js';
+
+export const USAGE = `Usage: echan <command> [options]
+
+Cue level (names from the motion set; list them with: echan cues)
+  cue <name> [--for <s>]          Play a cue, e.g. echan cue teasing
+  cues                            List cue names with descriptions
+  state <group>=<option>…         Persistent props, e.g. echan state outfit=pop arms=up
+  look <mode>                     cursor, user, screen, left, right, up, down, away
+  text <line> [--for <s>]         Show a line in the dialogue box, without voice
+  ui <key>=on|off…                bubble, hooks, mute
+
+Direct level (any rig parameter; list them with: echan rig)
+  params <Id>=<value>… [--fade <s>] [--hold <s>]   Hold values until released (or for --hold)
+  release [<Id>…|all] [--fade <s>]                 Give parameters back (default: all)
+  expression <id|none>            Fade a runtime expression in or out
+  clip <name|none>                Play a clip (Idle, Blink, Nod, Shake, Talk)
+  behaviors <key>=on|off…         blink, breath, idle
+  send <json|->                   Send any protocol command (timeline, define, batch); - reads stdin
+
+Queries
+  status                          Current cue, state, held parameters, all values (JSON)
+  rig                             Parameters with ranges, expressions, clips, cues, states (JSON)
+  snapshot <out.png> [--scale <0.1..1>]   Save a transparent PNG of her current pose
+  ping                            Exit 0 when the app is running
+
+Voice and avatar (each on or off: four modes; on also records this clone for hooks copied
+out of it, such as the kyoten plugin)
+  voice on                        Turn voice on and start the engine
+  voice off                       Turn voice off, stop speaking, and stop the engine
+  voice <command…>                Any engine command: status, stop, model, voice, asr, test,
+                                  make, import (echan voice help prints their usage)
+  avatar on|off                   Show E-chan on the desktop (starts the app), or quit her
+  daemon status|stop              The background process that speaks: show it, or stop it
+
+Setup
+  setup [--voice-config <kyoten-voice config.json>]
+                                  Record this clone, check what each mode needs (with Fix lines)
+  install [--harness claude,codex,agy,dsh] [--scope global|project] [--project <dir>] [--yes]
+                                  Add the echan hook and skill to each CLI (asks for the scope;
+                                  every changed file is backed up first). In a kyoten workspace it
+                                  warns first: use the kyoten plugin there (--yes installs anyway)
+  uninstall [--harness …] [--scope …] [--project <dir>]
+                                  Remove exactly what install added
+  fetch [--file <archive>] [--force]
+                                  Install the E-chan model release (personal-use terms in LICENSE),
+                                  checked against the SHA-256 pinned in assets.json
+  pack-model --version <v> [--out <dir>]
+                                  Maintainer: pack the imported model as a release asset and pin it
+  import <viewer.html> [--model3 <model3.json>] [--out <dir>] [--force]
+      Extract a live2d-from-image single-file viewer into the app's model folder
+
+Exit codes: 0 done, 1 refused or failed (with a Fix line), 2 usage error, 3 app not running.`;
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+/**
+ * @typedef {{
+ *   out: (s: string) => void, err: (s: string) => void,
+ *   settingsFile?: string, installFile?: string, daemonSocket?: string, root?: string,
+ *   startApp?: () => void, home?: string, cwd?: string, env?: NodeJS.ProcessEnv,
+ *   ask?: (question: string) => Promise<string>, fetch?: typeof fetch, modelDir?: string, setupOptions?: Partial<import('./setup.js').SetupOptions>,
+ *   importViewer?: typeof importViewer, request?: typeof request, socketPath?: string,
+ *   readStdin?: () => Promise<string>, writeFile?: (file: string, data: Buffer) => void,
+ *   spawn?: typeof nodeSpawn
+ * }} Deps
+ */
+
+class UsageError extends Error {}
+
+/** @param {string} s */
+function onOff(s) {
+  if (s === 'on' || s === 'true') return true;
+  if (s === 'off' || s === 'false') return false;
+  throw new UsageError(`expected on or off, got "${s}"`);
+}
+
+/** @param {string[]} pairs @param {(v: string) => unknown} convert */
+function keyValues(pairs, convert) {
+  if (pairs.length === 0) throw new UsageError('expected one or more key=value pairs');
+  return Object.fromEntries(
+    pairs.map((pair) => {
+      const at = pair.indexOf('=');
+      if (at <= 0) throw new UsageError(`expected key=value, got "${pair}"`);
+      return [pair.slice(0, at), convert(pair.slice(at + 1))];
+    })
+  );
+}
+
+/** @param {string | undefined} s @param {string} name */
+function number(s, name) {
+  if (s === undefined) return undefined;
+  const n = Number(s);
+  if (!Number.isFinite(n)) throw new UsageError(`${name} must be a number, got "${s}"`);
+  return n;
+}
+
+/** @param {string} s */
+const noneToNull = (s) => (s === 'none' ? null : s);
+
+/**
+ * Turns a command line into one protocol command.
+ * @param {string} name
+ * @param {string[]} args
+ * @param {() => Promise<string>} readStdin
+ */
+export async function toCommand(name, args, readStdin) {
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      for: { type: 'string' },
+      fade: { type: 'string' },
+      hold: { type: 'string' },
+    },
+  });
+  const one = () => {
+    if (positionals.length !== 1) throw new UsageError(`${name} takes one argument`);
+    return positionals[0];
+  };
+  const extra = Object.fromEntries(
+    Object.entries({
+      for: number(values.for, '--for'),
+      fade: number(values.fade, '--fade'),
+      hold: number(values.hold, '--hold'),
+    }).filter(([, v]) => v !== undefined)
+  );
+  switch (name) {
+    case 'cue':
+      return { cue: one(), ...extra };
+    case 'state':
+      return { state: keyValues(positionals, String) };
+    case 'look':
+      return { look: one() };
+    case 'text':
+      if (positionals.length === 0) throw new UsageError('text takes the line to show');
+      return { text: positionals.join(' '), ...extra };
+    case 'ui':
+      return { op: 'ui', ...keyValues(positionals, onOff) };
+    case 'behaviors':
+      return { op: 'behaviors', ...keyValues(positionals, onOff) };
+    case 'params':
+      return { op: 'params', values: keyValues(positionals, (v) => number(v, 'value')), ...extra };
+    case 'release':
+      return {
+        op: 'release',
+        params: positionals.length === 0 || positionals.includes('all') ? 'all' : positionals,
+        ...extra,
+      };
+    case 'expression':
+      return { op: 'expression', id: noneToNull(one()) };
+    case 'clip':
+      return { op: 'clip', id: noneToNull(one()) };
+    default: {
+      const source = one();
+      const text = source === '-' ? await readStdin() : source;
+      try {
+        return JSON.parse(text);
+      } catch {
+        throw new UsageError('send takes one JSON command (or - to read it from stdin)');
+      }
+    }
+  }
+}
+
+/**
+ * One request to the app, or with `daemon` to the background daemon; a `json` body makes it a POST.
+ * @param {Deps} deps @param {string} route @param {{ json?: unknown, daemon?: boolean }} [o]
+ */
+function call(deps, route, { json, daemon = false } = {}) {
+  return (deps.request ?? request)({
+    socketPath: daemon
+      ? (deps.daemonSocket ?? daemonSocketPath())
+      : (deps.socketPath ?? socketPath()),
+    path: route,
+    ...(json !== undefined && { method: /** @type {const} */ ('POST'), json }),
+  });
+}
+
+/**
+ * Resolves undefined instead of rejecting when nothing is listening.
+ * @template T @param {Promise<T>} pending @returns {Promise<T | undefined>}
+ */
+const unlessDown = (pending) =>
+  pending.catch((error) => {
+    if (!(error instanceof NotRunningError)) throw error;
+    return undefined;
+  });
+
+/** Records this clone in install.json, for hooks copied out of it. @param {Deps} deps */
+const record = (deps) => recordClone(deps.installFile ?? installPath(), deps.root ?? ROOT);
+
+/** @param {Deps} deps @param {{ status: number, json?: any }} res */
+function failed(deps, res) {
+  const json = res.json ?? {};
+  deps.err(`Error: ${json.error ?? `HTTP ${res.status}`}${json.fix ? `\nFix: ${json.fix}` : ''}`);
+  return 1;
+}
+
+/** @param {string} name @param {string[]} args @param {Deps} deps */
+async function runControl(name, args, deps) {
+  const command = await toCommand(name, args, deps.readStdin ?? readStdin);
+  const res = await call(deps, '/v1/command', { json: command });
+  if (res.status !== 200) return failed(deps, res);
+  for (const note of res.json.notes ?? []) deps.out(`note: ${note}`);
+  deps.out(`ok (cue: ${res.json.cue})`);
+  return 0;
+}
+
+/** @param {any} json @param {Deps} deps */
+const printJson = (json, deps) => deps.out(JSON.stringify(json, null, 2));
+
+/**
+ * A query command: GET [route] and show the answer.
+ * @param {string} route @param {(json: any, deps: Deps) => void} [show]
+ * @returns {(args: string[], deps: Deps) => Promise<number>}
+ */
+const query =
+  (route, show = printJson) =>
+  async (_args, deps) => {
+    const res = await call(deps, route);
+    if (res.status !== 200) return failed(deps, res);
+    show(res.json, deps);
+    return 0;
+  };
+
+/** @type {Record<string, (args: string[], deps: Deps) => Promise<number>>} */
+const QUERIES = {
+  status: query('/v1/state'),
+  rig: query('/v1/rig'),
+  cues: query('/v1/cues', (json, deps) => {
+    for (const c of json.cues) {
+      deps.out(`${c.name.padEnd(10)} ${c.description}${c.duration ? ` (${c.duration} s)` : ''}`);
+    }
+  }),
+  ping: query('/v1/health', (json, deps) =>
+    deps.out(`E-chan ${json.version} is running (pid ${json.pid})`)
+  ),
+  async snapshot(args, deps) {
+    const { values, positionals } = parseArgs({
+      args,
+      allowPositionals: true,
+      options: { scale: { type: 'string' } },
+    });
+    if (positionals.length !== 1) throw new UsageError('snapshot takes the output PNG path');
+    const scale = number(values.scale, '--scale') ?? 1;
+    const res = await call(deps, `/v1/snapshot?scale=${scale}`);
+    if (res.status !== 200) return failed(deps, res);
+    (deps.writeFile ?? writeFileSync)(positionals[0], /** @type {Buffer} */ (res.body));
+    deps.out(`Saved ${positionals[0]}`);
+    return 0;
+  },
+};
+
+/**
+ * Runs src/voice/voice.js (kyoten-voice's engine CLI) with the arguments, in this terminal.
+ * @param {string[]} args @param {Deps} deps @returns {Promise<number>}
+ */
+function voiceCli(args, deps) {
+  /* c8 ignore next -- the real spawn */
+  const spawn = deps.spawn ?? nodeSpawn;
+  const script = path.join(deps.root ?? ROOT, 'src', 'voice', 'voice.js');
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [script, ...args], { stdio: 'inherit' });
+    child.once('error', () => resolve(1));
+    child.once('close', (code) => resolve(code ?? 1));
+  });
+}
+
+/** @param {string[]} args @param {Deps} deps */
+async function runVoice(args, deps) {
+  const [sub] = args;
+  if (sub === undefined) throw new UsageError('voice takes on, off, or an engine command');
+  if (sub !== 'on' && sub !== 'off') return voiceCli(args, deps);
+  const on = sub === 'on';
+  setSwitch(deps.settingsFile ?? settingsPath(), 'voice', on);
+  if (on) record(deps);
+  else await unlessDown(call(deps, '/v1/stop', { json: {}, daemon: true }));
+  deps.out(`voice ${sub}`);
+  return voiceCli([sub], deps);
+}
+
+/**
+ * The CLIs that look installed: a config folder in the home folder.
+ * @param {string} home @param {NodeJS.ProcessEnv} env
+ * @returns {import('../install/targets.js').Harness[]}
+ */
+function detectHarnesses(home, env) {
+  return /** @type {const} */ (['claude', 'codex', 'agy']).filter((h) =>
+    existsSync(
+      h === 'claude'
+        ? path.join(home, '.claude')
+        : h === 'codex'
+          ? (env.CODEX_HOME ?? path.join(home, '.codex'))
+          : path.join(home, '.gemini')
+    )
+  );
+}
+
+/**
+ * Why a direct install does not belong in a kyoten workspace.
+ * @param {string} project @param {string} scope
+ */
+function kyotenWarning(project, scope) {
+  const harm =
+    scope === 'project'
+      ? "it runs the hooks twice beside the plugin and writes this machine's clone path into kyoten's tracked .codex/hooks.json and .agents/hooks.json"
+      : 'the global entries run here too, so it runs the hooks twice beside the plugin';
+  return [
+    `Warning: ${project} is a kyoten workspace. Add echan there as a kyoten plugin instead:`,
+    '  pnpm plugin add --url shino369/echan --hook echan --skill echan   # or --dir <clone>',
+    `kyoten then wires it into every CLI from git-ignored files. A direct install there: ${harm}.`,
+  ].join('\n');
+}
+
+/** @param {string[]} args @param {Deps} deps @param {'install' | 'uninstall'} mode */
+async function runInstall(args, deps, mode) {
+  /* c8 ignore next -- the real environment */
+  const env = deps.env ?? process.env;
+  if (env.ECHAN_VIA_KYOTEN === '1') {
+    deps.err(
+      `Error: kyoten already runs the echan hook for every CLI it manages.\nFix: run ${mode} from the clone only for CLIs outside kyoten (node <clone>/cli/echan.js ${mode})`
+    );
+    return 1;
+  }
+  const { values } = parseArgs({
+    args,
+    options: {
+      harness: { type: 'string' },
+      scope: { type: 'string' },
+      project: { type: 'string' },
+      yes: { type: 'boolean' },
+    },
+  });
+  /* c8 ignore next 2 -- the real home and folder */
+  const home = deps.home ?? os.homedir();
+  const cwd = deps.cwd ?? process.cwd();
+  const harnesses = values.harness
+    ? values.harness.split(',').map((h) => h.trim())
+    : detectHarnesses(home, env);
+  for (const h of harnesses) {
+    if (!HARNESSES.includes(/** @type {any} */ (h)))
+      throw new UsageError(`unknown harness "${h}" (claude, codex, agy, dsh)`);
+  }
+  if (harnesses.length === 0) {
+    throw new UsageError('no agent CLI found in your home folder; pass --harness claude,codex,agy');
+  }
+  let scope = values.scope;
+  if (scope === undefined) {
+    if (!deps.ask) throw new UsageError('pass --scope global or --scope project');
+    const project = path.resolve(values.project ?? cwd);
+    const answer = (
+      await deps.ask(
+        `${mode === 'install' ? 'Install for' : 'Uninstall from'} every project (global) or only ${project} (project)? [global/project] `
+      )
+    )
+      .trim()
+      .toLowerCase();
+    scope = answer.startsWith('g') ? 'global' : answer.startsWith('p') ? 'project' : undefined;
+    if (!scope) throw new UsageError(`expected global or project, got "${answer}"`);
+  }
+  if (scope !== 'global' && scope !== 'project') {
+    throw new UsageError(`--scope is global or project, got "${scope}"`);
+  }
+  const project = path.resolve(values.project ?? cwd);
+  if (mode === 'install' && existsSync(path.join(project, '.kyoten'))) {
+    deps.err(kyotenWarning(project, scope));
+    if (!values.yes) {
+      if (!deps.ask) {
+        deps.err('Fix: add echan as a kyoten plugin, or pass --yes to install directly anyway');
+        return 1;
+      }
+      const answer = (await deps.ask('Install anyway? [y/N] ')).trim().toLowerCase();
+      if (!answer.startsWith('y')) {
+        deps.err('Not installed.');
+        return 1;
+      }
+    }
+  }
+  const options = {
+    harnesses: /** @type {import('../install/targets.js').Harness[]} */ (harnesses),
+    scope: /** @type {'global' | 'project'} */ (scope),
+    project,
+    home,
+    env,
+  };
+  if (mode === 'install') record(deps);
+  const results =
+    mode === 'install' ? install({ ...options, clone: deps.root ?? ROOT }) : uninstall(options);
+  let failed = false;
+  for (const r of results) {
+    if (r.refused) {
+      deps.out(`${r.harness}: skipped: ${r.refused}`);
+      failed ||= r.harness !== 'dsh';
+      continue;
+    }
+    const file = r.changed
+      ? `${r.hooksFile} updated${r.backup ? ` (backup: ${r.backup})` : ''}`
+      : `${r.hooksFile} unchanged`;
+    deps.out(`${r.harness}: ${file}${r.skill ? `; skill ${r.skill}` : ''}`);
+    if (r.note) deps.out(`  ${r.note}`);
+  }
+  return failed ? 1 : 0;
+}
+
+/** @param {string[]} args @param {Deps} deps */
+async function runSetup(args, deps) {
+  const { values } = parseArgs({ args, options: { 'voice-config': { type: 'string' } } });
+  const root = deps.root ?? ROOT;
+  const { checks, notes } = setup({
+    root,
+    installFile: deps.installFile ?? installPath(),
+    modelDir: modelDir(),
+    // After a copied voice config, so its "speech" path counts.
+    speech: () => loadConfig(path.join(root, 'src', 'voice')).speech,
+    ...(values['voice-config'] && { voiceConfig: path.resolve(values['voice-config']) }),
+    ...deps.setupOptions,
+  });
+  for (const note of notes) deps.out(note);
+  for (const c of checks) {
+    deps.out(`${c.ok ? '✓' : '✗'} ${c.name}: ${c.detail}${c.ok ? '' : `\n  Fix: ${c.fix}`}`);
+  }
+  deps.out(
+    'Next: node cli/echan.js voice on and/or avatar on, then node cli/echan.js install (or the kyoten plugin)'
+  );
+  return checks.some((c) => c.required && !c.ok) ? 1 : 0;
+}
+
+/** @param {string[]} args @param {Deps} deps */
+async function runFetch(args, deps) {
+  const { values } = parseArgs({
+    args,
+    options: { file: { type: 'string' }, force: { type: 'boolean', default: false } },
+  });
+  const root = deps.root ?? ROOT;
+  const model = pinnedModel(path.join(root, 'assets.json'));
+  const target = deps.modelDir ?? modelDir();
+  let archive = values.file && path.resolve(values.file);
+  /** @type {string | null} */
+  let temp = null;
+  try {
+    if (!archive) {
+      mkdirSync(path.dirname(target), { recursive: true });
+      temp = mkdtempSync(path.join(path.dirname(target), '.download-'));
+      archive = path.join(temp, model.name);
+      deps.out(`Downloading ${model.name} (${(model.bytes / 1e6).toFixed(1)} MB)`);
+      await download(model, archive, deps.fetch);
+    }
+    const result = await installModel({ archive, model, modelDir: target, force: values.force });
+    deps.out(`Installed E-chan model ${model.version} in ${result.modelDir}`);
+    if (result.kept) deps.out(`The previous model is kept in ${result.kept}`);
+    deps.out('The model is for personal use only; see LICENSE.');
+    return 0;
+  } finally {
+    if (temp) rmSync(temp, { recursive: true, force: true });
+  }
+}
+
+/** @param {string[]} args @param {Deps} deps */
+async function runPackModel(args, deps) {
+  const { values } = parseArgs({
+    args,
+    options: { version: { type: 'string' }, out: { type: 'string' } },
+  });
+  if (!values.version) throw new UsageError('pack-model needs --version, e.g. --version 2.2');
+  const root = deps.root ?? ROOT;
+  const { file, model } = await packModel({
+    modelDir: deps.modelDir ?? modelDir(),
+    licenseFile: path.join(root, 'LICENSE'),
+    outDir: path.resolve(values.out ?? '.'),
+    version: values.version,
+    assetsFile: path.join(root, 'assets.json'),
+  });
+  deps.out(`Packed ${file} (${model.bytes} bytes, SHA-256 ${model.sha256})`);
+  deps.out(`Pinned in assets.json. Release it as tag ${model.tag} with that file attached.`);
+  return 0;
+}
+
+/** @param {string[]} args @param {Deps} deps */
+async function runAvatar(args, deps) {
+  const [sub] = args;
+  if (sub !== 'on' && sub !== 'off') throw new UsageError('avatar takes on or off');
+  setSwitch(deps.settingsFile ?? settingsPath(), 'avatar', sub === 'on');
+  if (sub === 'off') {
+    await unlessDown(call(deps, '/v1/quit', { json: {} }));
+    deps.out('avatar off');
+    return 0;
+  }
+  record(deps);
+  const running = await call(deps, '/v1/health').then(
+    (res) => res.status === 200,
+    () => false
+  );
+  /* c8 ignore next -- the real app */
+  if (!running) (deps.startApp ?? startApp)();
+  deps.out(running ? 'avatar on (E-chan is already up)' : 'avatar on (starting E-chan)');
+  return 0;
+}
+
+/** @param {string[]} args @param {Deps} deps */
+async function runDaemon(args, deps) {
+  const [sub] = args;
+  if (sub !== 'status' && sub !== 'stop') throw new UsageError('daemon takes status or stop');
+  const res = await unlessDown(
+    sub === 'status'
+      ? call(deps, '/v1/status', { daemon: true })
+      : call(deps, '/v1/exit', { json: {}, daemon: true })
+  );
+  if (!res) {
+    deps.out('daemon is not running (a hook starts it when voice or avatar is on)');
+    return sub === 'status' ? 3 : 0;
+  }
+  if (res.status !== 200) return failed(deps, res);
+  deps.out(sub === 'status' ? JSON.stringify(res.json, null, 2) : 'daemon stopped');
+  return 0;
+}
+
+/** @param {string[]} args @param {Deps} deps */
+async function runImport(args, deps) {
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      model3: { type: 'string' },
+      out: { type: 'string' },
+      force: { type: 'boolean', default: false },
+    },
+  });
+  if (positionals.length !== 1) throw new UsageError('import takes one viewer HTML path');
+  const result = await (deps.importViewer ?? importViewer)({
+    htmlPath: positionals[0],
+    outDir: values.out ?? modelDir(),
+    model3Path: values.model3,
+    force: values.force,
+  });
+  const { inventory } = result;
+  deps.out(
+    `Imported into ${result.outDir}: ${inventory.parameters.length} parameters, ` +
+      `${inventory.expressions.length} expressions, ${inventory.clips.length} clips ` +
+      `(${Object.keys(inventory.clipAliases).join(', ') || 'no clip names; pass --model3'})`
+  );
+  return 0;
+}
+
+const CONTROL = [
+  'cue',
+  'state',
+  'look',
+  'text',
+  'ui',
+  'behaviors',
+  'params',
+  'release',
+  'expression',
+  'clip',
+  'send',
+];
+
+/* c8 ignore next 6 -- reads the real stdin */
+async function readStdin() {
+  /** @type {Buffer[]} */
+  const parts = [];
+  for await (const part of process.stdin) parts.push(part);
+  return Buffer.concat(parts).toString('utf8');
+}
+
+/**
+ * Runs one CLI invocation and returns its exit code.
+ * @param {string[]} argv
+ * @param {Deps} [deps]
+ */
+export async function main(argv, deps = { out: console.log, err: console.error }) {
+  const [name, ...rest] = argv;
+  const command = name === undefined || name === '--help' || name === '-h' ? 'help' : name;
+  /** @type {Record<string, (args: string[], deps: Deps) => Promise<number>>} */
+  const commands = {
+    ...QUERIES,
+    import: runImport,
+    avatar: runAvatar,
+    install: (args, d) => runInstall(args, d, 'install'),
+    uninstall: (args, d) => runInstall(args, d, 'uninstall'),
+    setup: runSetup,
+    fetch: runFetch,
+    'pack-model': runPackModel,
+    voice: runVoice,
+    daemon: runDaemon,
+    help: async (_args, d) => (d.out(USAGE), 0),
+  };
+  const run = CONTROL.includes(command)
+    ? (/** @type {string[]} */ args, /** @type {Deps} */ d) => runControl(command, args, d)
+    : Object.hasOwn(commands, command)
+      ? commands[command]
+      : undefined;
+  if (!run) {
+    deps.err(`Unknown command: ${command}\nFix: echan help`);
+    return 2;
+  }
+  try {
+    return await run(rest, deps);
+  } catch (error) {
+    if (error instanceof NotRunningError) {
+      deps.err(error.message);
+      return 3;
+    }
+    const message = /** @type {Error} */ (error).message;
+    const usage =
+      error instanceof UsageError ||
+      /** @type {any} */ (error).code?.startsWith?.('ERR_PARSE_ARGS');
+    deps.err(usage ? `${message}\nFix: echan help` : `Error: ${message}`);
+    return usage ? 2 : 1;
+  }
+}
+
+/* c8 ignore start -- process entry point */
+const invoked = process.argv[1] && realpathSync(process.argv[1]);
+if (invoked === fileURLToPath(import.meta.url)) {
+  /** @param {string} question */
+  const ask = async (question) => {
+    const { createInterface } = await import('node:readline/promises');
+    const rl = createInterface({ input: process.stdin, output: process.stdout });
+    try {
+      return await rl.question(question);
+    } finally {
+      rl.close();
+    }
+  };
+  process.exitCode = await main(process.argv.slice(2), {
+    out: console.log,
+    err: console.error,
+    ...(process.stdin.isTTY && { ask }),
+  });
+}
+/* c8 ignore stop */

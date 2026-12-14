@@ -1,0 +1,362 @@
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  createDaemon,
+  ENGINE_RETRY_MS,
+  MAX_EVENT_BYTES,
+  startDaemonServer,
+} from '../../src/daemon/daemon.js';
+import { loadConfig } from '../../src/voice/config.js';
+import { request } from '../../src/shared/client.js';
+import { fresh } from '../support.js';
+
+const config = loadConfig(fresh());
+
+/** @param {string} reply @param {string} [session] */
+const stop = (reply, session = 's') => ({
+  harness: 'claude',
+  payload: { hook_event_name: 'Stop', session_id: session, last_assistant_message: reply },
+});
+
+/** @param {Partial<import('../../src/daemon/daemon.js').DaemonDeps>} over */
+function setup(over = {}) {
+  /** @type {any[]} */
+  const sinks = [];
+  /** @type {string[]} */
+  const spoken = [];
+  const deps = {
+    loadSwitches: () => ({ voice: true, avatar: false }),
+    loadVoiceConfig: () => config,
+    engineUp: async () => true,
+    speak: vi.fn(async (job, _config, { play, isAlive }) => {
+      spoken.push(job.requests.join(''));
+      if (isAlive()) play(Buffer.alloc(4), 8000);
+    }),
+    makeSink: () => {
+      const sink = { play: vi.fn(), finish: vi.fn(async () => {}), stop: vi.fn() };
+      sinks.push(sink);
+      return sink;
+    },
+    log: vi.fn(),
+    onIdleExit: vi.fn(),
+    app: { ensure: vi.fn(async () => true), send: vi.fn(async () => true) },
+    bubble: vi.fn(async (/** @type {string} */ reply) => [{ text: reply, tag: '[優しく]' }]),
+    ...over,
+  };
+  const daemon = createDaemon(/** @type {any} */ (deps));
+  return { daemon, deps: /** @type {any} */ (deps), sinks, spoken };
+}
+
+/** Lets queued events and the jobs they start run. */
+/** @param {ReturnType<typeof createDaemon>} daemon */
+const flush = async (daemon) => {
+  await daemon.settled();
+  await new Promise((r) => setTimeout(r, 0));
+};
+
+describe('createDaemon', () => {
+  /** @type {ReturnType<typeof createDaemon>[]} */
+  const open = [];
+  afterEach(() => open.splice(0).forEach((d) => d.close()));
+
+  it('speaks a reply through the sink and drains it', async () => {
+    const { daemon, deps, sinks, spoken } = setup();
+    open.push(daemon);
+    expect(daemon.event(stop('おじさん、できたよ。'))).toEqual({ ok: true });
+    await flush(daemon);
+    expect(spoken).toEqual(['おじさん、できたよ。']);
+    expect(sinks[0].play).toHaveBeenCalledOnce();
+    expect(sinks[0].finish).toHaveBeenCalledOnce();
+    expect(deps.log).toHaveBeenCalledWith('claude stop: speaking');
+  });
+
+  it('does nothing with both switches off', async () => {
+    const { daemon, deps } = setup({ loadSwitches: () => ({ voice: false, avatar: false }) });
+    open.push(daemon);
+    daemon.event(stop('おわったよ。'));
+    daemon.event({ harness: 'claude', payload: { hook_event_name: 'PreToolUse' } });
+    await flush(daemon);
+    expect(deps.speak).not.toHaveBeenCalled();
+    expect(deps.app.ensure).not.toHaveBeenCalled();
+    expect(deps.app.send).not.toHaveBeenCalled();
+  });
+
+  it('voice and avatar: speaks through the app sink and sends hook reactions', async () => {
+    const makeSink = vi.fn(() => ({
+      play: vi.fn(),
+      line: vi.fn(),
+      finish: vi.fn(async () => {}),
+      stop: vi.fn(),
+    }));
+    const { daemon, deps } = setup({
+      loadSwitches: () => ({ voice: true, avatar: true }),
+      makeSink,
+    });
+    open.push(daemon);
+    daemon.event({ harness: 'claude', payload: { hook_event_name: 'PreToolUse' } });
+    daemon.event({
+      harness: 'claude',
+      payload: { hook_event_name: 'PostToolUse', tool_response: { exit_code: 1 } },
+    });
+    daemon.event(stop('できたよ。'));
+    await flush(daemon);
+    expect(deps.app.send.mock.calls.map((/** @type {any[]} */ c) => c[0])).toEqual([
+      { hook: 'pre_tool' },
+      { hook: 'post_tool_error' },
+      { hook: 'stop' },
+    ]);
+    expect(makeSink).toHaveBeenCalledWith(config, true);
+    expect(deps.speak.mock.calls[0][2].onLine).toBeTypeOf('function');
+    expect(deps.bubble).not.toHaveBeenCalled();
+  });
+
+  it('voice only, or the app not up yet: speaks through the player', async () => {
+    const makeSink = vi.fn(() => ({ play: vi.fn(), finish: vi.fn(async () => {}), stop: vi.fn() }));
+    const { daemon, deps } = setup({
+      loadSwitches: () => ({ voice: true, avatar: true }),
+      makeSink,
+      app: { ensure: vi.fn(async () => false), send: vi.fn(async () => true) },
+    });
+    open.push(daemon);
+    daemon.event(stop('できたよ。'));
+    await flush(daemon);
+    expect(makeSink).toHaveBeenCalledWith(config, false);
+    expect(deps.app.send).not.toHaveBeenCalled();
+  });
+
+  it('avatar only: puts the reply in the dialogue box, with no engine', async () => {
+    const { daemon, deps } = setup({
+      loadSwitches: () => ({ voice: false, avatar: true }),
+      engineUp: vi.fn(async () => true),
+    });
+    open.push(daemon);
+    daemon.event(stop('token=abcdefghijklmnopqrstuvwxyz0123456789 のこと、できたよ。'));
+    await flush(daemon);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(deps.engineUp).not.toHaveBeenCalled();
+    expect(deps.speak).not.toHaveBeenCalled();
+    expect(deps.bubble.mock.calls[0][0]).not.toContain('abcdefghijklmnopqrstuvwxyz0123456789');
+    expect(deps.app.send).toHaveBeenCalledWith({ hook: 'stop' });
+    expect(deps.app.send).toHaveBeenCalledWith(
+      expect.objectContaining({ tag: '[優しく]', for: expect.any(Number) })
+    );
+    expect(deps.log).toHaveBeenCalledWith('claude stop: dialogue box');
+  });
+
+  it('falls back to the dialogue box when the engine is down', async () => {
+    const { daemon, deps } = setup({
+      loadSwitches: () => ({ voice: true, avatar: true }),
+      engineUp: async () => false,
+    });
+    open.push(daemon);
+    daemon.event(stop('できたよ。'));
+    daemon.event({ harness: 'codex', payload: { hook_event_name: 'Stop' } });
+    await flush(daemon);
+    expect(deps.bubble).toHaveBeenCalledOnce();
+    expect(deps.log).toHaveBeenCalledWith('claude stop: engine down');
+  });
+
+  it('starts the engine when voice is on and it is down, then speaks', async () => {
+    let up = false;
+    const startEngine = vi.fn(async () => {
+      up = true;
+      return true;
+    });
+    const { daemon, deps, spoken } = setup({ engineUp: async () => up, startEngine });
+    open.push(daemon);
+    daemon.event(stop('おまたせ。'));
+    daemon.event(stop('もう一回。', 's2'));
+    await flush(daemon);
+    expect(startEngine).toHaveBeenCalledOnce();
+    expect(spoken).toEqual(['おまたせ。', 'もう一回。']);
+    expect(deps.log).toHaveBeenCalledWith('engine down: starting it');
+  });
+
+  it('falls back to the dialogue box when the engine will not start, and waits to retry', async () => {
+    let clock = 0;
+    const startEngine = vi.fn(async () => false);
+    const { daemon, deps } = setup({
+      loadSwitches: () => ({ voice: true, avatar: true }),
+      engineUp: async () => false,
+      startEngine,
+      now: () => clock,
+    });
+    open.push(daemon);
+    daemon.event(stop('できたよ。'));
+    daemon.event(stop('まだ？', 's2'));
+    await flush(daemon);
+    expect(startEngine).toHaveBeenCalledOnce();
+    expect(deps.bubble).toHaveBeenCalledTimes(2);
+    expect(deps.log).toHaveBeenCalledWith('engine did not start; next try in 60 s');
+    clock = ENGINE_RETRY_MS;
+    daemon.event(stop('こんどは？', 's3'));
+    await flush(daemon);
+    expect(startEngine).toHaveBeenCalledTimes(2);
+    startEngine.mockRejectedValueOnce(new Error('spawn failed'));
+    clock = 2 * ENGINE_RETRY_MS;
+    daemon.event(stop('さいご。', 's4'));
+    await flush(daemon);
+    expect(startEngine).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps the dialogue box out of progress notes', async () => {
+    const { daemon, deps } = setup({ loadSwitches: () => ({ voice: false, avatar: true }) });
+    open.push(daemon);
+    daemon.event({ harness: 'claude', payload: { hook_event_name: 'PostToolUse' } });
+    await flush(daemon);
+    expect(deps.bubble).not.toHaveBeenCalled();
+    expect(deps.app.send).toHaveBeenCalledWith({ hook: 'post_tool' });
+  });
+
+  it('logs why a reply was not spoken', async () => {
+    const { daemon, deps } = setup({ engineUp: async () => false });
+    open.push(daemon);
+    daemon.event(stop('hi'));
+    await flush(daemon);
+    expect(deps.log).toHaveBeenCalledWith('claude stop: engine down');
+  });
+
+  it('cancels the reply playing when a new one arrives', async () => {
+    /** @type {() => void} */
+    let release = () => {};
+    const { daemon, sinks, spoken } = setup({
+      speak: async (job, _c, { isAlive }) => {
+        spoken.push(job.requests.join(''));
+        if (spoken.length === 1) await new Promise((r) => (release = () => r(undefined)));
+        expect(isAlive()).toBe(spoken.length > 1);
+      },
+    });
+    open.push(daemon);
+    daemon.event(stop('一つ目。'));
+    await flush(daemon);
+    daemon.event(stop('二つ目。', 's2'));
+    await flush(daemon);
+    release();
+    await flush(daemon);
+    expect(spoken).toEqual(['一つ目。', '二つ目。']);
+    expect(sinks[0].stop).toHaveBeenCalledOnce();
+    expect(sinks[0].finish).not.toHaveBeenCalled();
+    expect(sinks[1].finish).toHaveBeenCalledOnce();
+  });
+
+  it('stops speaking on request and reports its status', async () => {
+    /** @type {() => void} */
+    let release = () => {};
+    const { daemon, sinks } = setup({
+      speak: () => new Promise((r) => (release = () => r(undefined))),
+    });
+    open.push(daemon);
+    daemon.event(stop('長い返事。'));
+    await flush(daemon);
+    expect(daemon.status()).toMatchObject({ ok: true, speaking: true, switches: { voice: true } });
+    expect(daemon.stop()).toEqual({ ok: true });
+    expect(sinks[0].stop).toHaveBeenCalledOnce();
+    expect(daemon.status().speaking).toBe(false);
+    release();
+  });
+
+  it('skips progress notes while a reply plays', async () => {
+    const progressConfig = {
+      ...config,
+      progress: { ...config.progress, enabled: true, cooldownMs: 0, skipWhilePlaying: true },
+    };
+    /** @type {() => void} */
+    let release = () => {};
+    const { daemon, deps } = setup({
+      loadVoiceConfig: () => progressConfig,
+      speak: () => new Promise((r) => (release = () => r(undefined))),
+    });
+    open.push(daemon);
+    const note = {
+      event: 'post_tool',
+      harness: 'claude',
+      session: 's',
+      raw: { transcript_path: '/nonexistent' },
+    };
+    daemon.event({ payload: note });
+    await flush(daemon);
+    expect(deps.log).toHaveBeenCalledWith('claude post_tool: no progress note');
+    daemon.event(stop('長い返事。'));
+    await flush(daemon);
+    daemon.event({ payload: note });
+    await flush(daemon);
+    expect(deps.log).toHaveBeenCalledWith('claude post_tool: already playing');
+    release();
+  });
+
+  it('refuses bodies that are not hook events and logs a failing handler', async () => {
+    const { daemon, deps } = setup({
+      loadVoiceConfig: () => {
+        throw new Error('bad config.json');
+      },
+    });
+    open.push(daemon);
+    expect(daemon.event({ nope: 1 })).toEqual({ ok: false, error: 'not a hook event' });
+    daemon.event(stop('hi'));
+    await flush(daemon);
+    expect(deps.log).toHaveBeenCalledWith('event: bad config.json');
+    deps.loadVoiceConfig = () => {
+      throw 'text';
+    };
+  });
+
+  it('exits after the idle time unless a reply is playing', async () => {
+    vi.useFakeTimers();
+    try {
+      /** @type {() => void} */
+      let release = () => {};
+      const { daemon, deps } = setup({
+        idleMs: 1000,
+        speak: () => new Promise((r) => (release = () => r(undefined))),
+      });
+      open.push(daemon);
+      vi.advanceTimersByTime(999);
+      expect(deps.onIdleExit).not.toHaveBeenCalled();
+      daemon.event(stop('まだ話してるよ。'));
+      await vi.advanceTimersByTimeAsync(10);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(deps.onIdleExit).not.toHaveBeenCalled();
+      release();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(deps.onIdleExit).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('startDaemonServer', () => {
+  it('answers events, status, stop, and exit on a private socket', async () => {
+    const dir = fresh();
+    const socketPath = path.join(dir, 'daemon.sock');
+    const { daemon } = setup();
+    const onExit = vi.fn();
+    const { close } = await startDaemonServer({ socketPath, daemon, onExit });
+    try {
+      /** @param {string} route @param {unknown} json */
+      const post = (route, json) => request({ socketPath, method: 'POST', path: route, json });
+      expect((await post('/v1/event', stop('はい。'))).json).toEqual({ ok: true });
+      expect((await post('/v1/event', { x: 1 })).status).toBe(400);
+      const big = await request({
+        socketPath,
+        method: 'POST',
+        path: '/v1/event',
+        raw: Buffer.alloc(MAX_EVENT_BYTES + 1, 0x20),
+      });
+      expect(big.status).toBe(400);
+      expect(
+        (await request({ socketPath, method: 'POST', path: '/v1/event', raw: Buffer.from('{') }))
+          .status
+      ).toBe(400);
+      expect((await request({ socketPath, path: '/v1/status' })).json).toMatchObject({ ok: true });
+      expect((await post('/v1/stop', {})).json).toEqual({ ok: true });
+      expect((await request({ socketPath, path: '/v1/nothing' })).status).toBe(404);
+      expect((await post('/v1/exit', {})).json).toEqual({ ok: true });
+      await new Promise((r) => setImmediate(r));
+      expect(onExit).toHaveBeenCalledOnce();
+    } finally {
+      daemon.close();
+      await close();
+    }
+  });
+});

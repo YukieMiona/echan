@@ -1,0 +1,255 @@
+# echan avatar — the desktop app
+
+The Electron app that shows E-chan: a frameless, transparent, always-on-top Live2D window that
+agents drive through a control protocol, at a cue level (one word from the motion set, for small
+models) or a direct level (any rig parameter). How the app fits with the hook, the daemon, and the
+voice engine is in [design.md](design.md); how to use and control her is in the
+[README](../README.md) and [skills/echan/SKILL.md](../skills/echan/SKILL.md). This page is the
+reference for the rig, the app's internals, and the protocol.
+
+## 1. The rig (E-chan v2.2)
+
+The model comes from a PSD2Live single-file viewer (`Echan.html`), which inlines the PSD2Live web
+player (`P2LPlayer`, WebGL 1, MIT), its WebAssembly runtime (MIT), and the rig with its textures.
+None of it is Live2D's proprietary Cubism SDK. `echan import` extracts them; `rig.json` records
+the inventory below.
+
+- Canvas 1530 × 2720; hit areas `HitAreaHead`, `HitAreaBody`; no pose groups.
+- Clips (`player.play(id)`): `modifier:m29…` = Idle (12 s loop), m30 Blink, m31 Nod (1.58 s),
+  m32 Shake (1.67 s), m33 Talk (6.04 s babble). The id suffix is hex of `motion`; the model3.json
+  motion groups give the names (`--model3` on import, kept as `clipAliases` in `rig.json`).
+- Expressions (`player.expression(id)`, 0.5 s fades): `smile sad angry surprised shy sleepy
+flustered teasing smug`, plus prop expressions `exp_moe_sleeve exp_tongue_toggle exp_droop_ears
+outfit_kareshirt outfit_pop exp_paws` (the app drives props by parameter instead).
+- 77 parameters, e.g. `ParamAngleX ±30`, `ParamAngleY ±20`, `ParamAngleZ ±15`, `ParamBodyAngleX/Y/Z
+±10`, `ParamBodyLean ±10`, `ParamKnee 0..1`, `ParamEyeL/ROpen 0..2 (1)`, `ParamEyeBallX/Y`,
+  `ParamA/I/U/E/O`, `ParamMouthOpenY`, `ParamOutfit 0..2`, `ParamArmPose`, `ParamPaws`,
+  `ParamTongue`, `ParamEarDroop`, `ParamBlush (0.76)`, hair and accessory swing parameters.
+- Player API: `create`, `play`, `expression`, `lookAt(x, y)`, `lipSync(level)`,
+  `setParameter`, `parameterRanges`, `parameterValues`, `behaviors(flags)` (1 blink, 2 breath,
+  4 gaze, 8 lip sync), `hitTest(clientX, clientY)`, `wind`, `resetSimulation`, `dispose`. The
+  canvas is created with `alpha: true, premultipliedAlpha: true` and cleared to `(0,0,0,0)`, so a
+  transparent window shows only the avatar.
+- The original viewer wraps `player.update` and rewrites parameters every frame: body follow
+  (`BODY_SHARE` X 0.28 / Y 0.3 / Z 0.33, 0.18 s lag), knee from pitch, breath, toggles (outfit
+  kare-shirt/pop exclusive, hands up, paws requires hands up, tongue, droop ears), and vowel lip
+  sync (LPC formants → `ParamA…O`, `VOWEL_OPEN` jaw levels). The app ports these as plain modules
+  with unit tests (`src/shared/procedural.js`, `lipsync.js`, `motions.js`).
+
+## 2. Model folder
+
+The model folder (macOS `~/Library/Application Support/echan/model/`, Windows
+`%APPDATA%\echan\model\`) holds:
+
+```text
+p2l.js  p2l_runtime.wasm  rig.p2lrt  web_ui.json  rig.json  [motions.json]
+```
+
+`echan import <viewer.html> [--model3 <model3.json>]` writes it from a live2d-from-image
+single-file viewer and checks the wasm and `P2LRT` magic bytes; `echan fetch` installs the E-chan
+release instead. The app uses the folder's own `motions.json` when there is one, else the clone's
+when the rig can play it, else a minimal set (idle, one cue per expression). The rig is the user's
+artwork and is never committed.
+
+## 3. The app
+
+### 3.1 Main process (`src/main/`)
+
+- Window: `transparent: true, frame: false, hasShadow: false, resizable: false, alwaysOnTop: true`
+  at level `floating`, `skipTaskbar`, visible on all workspaces. A 360 × 640 avatar area at scale
+  1 (the canvas aspect is 9 : 16) plus room for the dialogue box, bottom-right of the primary
+  display; scale 50–200 % in 10 % steps.
+- Click-through: the window ignores the mouse (`setIgnoreMouseEvents(true, { forward: true })`);
+  the renderer reads the canvas alpha under each forwarded move and asks main to take clicks
+  while the cursor is over her. Clicks on empty pixels reach the windows below.
+- Gaze: polls `screen.getCursorScreenPoint()` every 33 ms and sends the cursor relative to her
+  head, so her eyes and head follow the mouse anywhere on the screen (look mode `cursor`).
+- Single instance (`requestSingleInstanceLock`). Window position, scale, outfit, and the menu
+  switches persist in `state.json` in the data folder.
+- Assets load over a custom `echan:` protocol; the control server is §4.1.
+
+### 3.2 Renderer (`src/renderer/`)
+
+- Loads `p2l.js`, `p2l_runtime.wasm`, and `rig.p2lrt` from the model folder. `contextIsolation`,
+  `sandbox`, no `nodeIntegration`, and a CSP of `default-src 'none'` with only `'self'` scripts,
+  styles, fonts, and connections.
+- The controller wraps `player.update` (the viewer's pattern) and runs the layer mixer (§5) once
+  per frame before the runtime update.
+- Pointer: drag moves the window, the wheel scales, a click on `HitAreaHead` plays `pat`, a click
+  elsewhere `shy`, a double click `surprised`, right click opens the menu.
+
+### 3.3 Audio and lip sync
+
+- The daemon streams raw s16le mono to `POST /v1/audio`. The renderer schedules each chunk as an
+  `AudioBufferSourceNode` back to back after a 100 ms lead (a `StreamClock` keeps where every
+  sample plays), and the analyser reads the 2048 samples ending at the one heard now.
+- The request returns once the last sample was heard, so the daemon knows when the reply ends.
+- Lip sync: RMS → `lipSync(level)`; LPC formants → `ParamA/I/U/E/O` weights (the viewer's
+  `BASE_FORMANTS` and `VOWEL_OPEN`). Analysis runs on the played samples, so the mouth matches what
+  the user hears.
+- A new stream replaces the old one. Mute in the tray keeps lip sync and sets the output gain to 0.
+
+### 3.4 Dialogue box
+
+- For each spoken line the daemon posts `POST /v1/chunk` `{"generation","offset","text"}`, where
+  `offset` is the line's first sample in the stream. When the played position reaches it, the
+  renderer shows the text and plays the cue its leading voice tag maps to (`motions.json` `tags`).
+- The line is typed out (at most 60 ms a character, done within 1.5 s) and then hidden.
+- `{"text":"…","for":4}` (CLI `echan text "…"`) shows a line without audio; ≤ 200 characters,
+  rendered with `textContent`, never as HTML. An optional `"tag"` plays that voice tag's cue too.
+- On/off: the menu's "Dialogue box", `echan ui bubble=on|off`, or `{"op":"ui","bubble":false}`;
+  default on. Off hides the box only; voice and lip sync go on.
+
+## 4. Control protocol
+
+### 4.1 Transport
+
+- HTTP/1.1 over `control.sock` in the data folder (folder 0700, socket 0600) on macOS and Linux,
+  and the per-user named pipe `\\.\pipe\echan-<user>` on Windows. There is no TCP port, and
+  browsers cannot reach either, which removes CSRF and DNS rebinding without tokens.
+- JSON requests at most 64 KB; audio up to 30 min of PCM per stream.
+- `curl --unix-socket` works for debugging; the `echan` CLI is the supported client.
+
+Routes: `GET /v1/health`, `/v1/rig`, `/v1/state`, `/v1/cues`, `/v1/snapshot?scale=`;
+`POST /v1/command`, `/v1/chunk`, `/v1/audio`, `/v1/quit`.
+
+### 4.2 Envelope
+
+`POST /v1/command` takes one command or `{"batch":[…]}` (≤ 32). Every response is
+`{"ok":true,…}` or `{"ok":false,"error":"…","fix":"…"}`; unknown keys are errors and the `fix`
+lists the valid values, so a small model can correct itself in one retry. The CLI maps these to
+exit codes (README, Control).
+
+### 4.3 Cue level
+
+```json
+{ "cue": "teasing" }
+{ "cue": "nod", "for": 2 }
+{ "cues": ["surprised", "smug"] }
+{ "state": { "outfit": "pop", "arms": "up", "ears": "droop" } }
+{ "look": "cursor" }
+{ "text": "やっほー", "for": 4, "tag": "[からかうように]" }
+{ "hook": "pre_tool" }
+```
+
+- `cue`: a name from the motion set. `for` seconds (0.3–30) overrides the cue's own duration.
+- `cues`: up to 4 played in order.
+- `state`: persistent props, each a closed set of options; the `requires` rules apply (`paws: on`
+  needs `arms: up` and `outfit: kareshirt`).
+- `look`: `cursor` or a name from `motions.json` `looks` (`user screen left right up down away`).
+- `hook`: `pre_tool`, `post_tool`, `post_tool_error`, or `stop`, mapped through `motions.json`
+  `hooks` (§6).
+
+### 4.4 Direct level
+
+```json
+{ "op": "params", "values": { "ParamAngleX": 12, "ParamEyeLOpen": 0.3 }, "fade": 0.25, "hold": 2 }
+{ "op": "timeline", "duration": 2.4, "loop": false,
+  "tracks": { "ParamAngleX": [[0, 0], [0.6, 15, "easeOut"], [2.4, 0, "easeInOut"]] } }
+{ "op": "release", "params": "all", "fade": 0.3 }
+{ "op": "expression", "id": "smug" }
+{ "op": "clip", "id": "Nod" }
+{ "op": "behaviors", "blink": true, "breath": true, "idle": false }
+{ "op": "ui", "bubble": true, "hooks": true, "mute": false }
+{ "op": "define", "cue": "peek", "spec": { … }, "save": true }
+```
+
+- `params`: values are clamped to the rig's ranges (and reported back when clamped); without
+  `hold` they stay until `release`.
+- `timeline`: keyframes `[t, value, easing?]`, easing `linear | easeIn | easeOut | easeInOut |
+step`; ≤ 80 tracks, ≤ 256 keys each, ≤ 60 s.
+- `expression` / `clip`: an expression id or `null`; a clip name (`Idle`, `Blink`, `Nod`, `Shake`,
+  `Talk`) or `null`.
+- `define`: adds a cue in the same format as `motions.json` (any but `idle`); with `save` it is
+  written to `motions.user.json` in the data folder, so a cue designed by a strong model becomes
+  one word for a small one.
+
+Queries: `/v1/rig` (parameters with ranges and defaults, clips, expressions, hit areas, cues,
+states), `/v1/state` (current values, active cue, expression, held parameters, behaviors,
+speaking, window), and `/v1/snapshot?scale=0.5` (a transparent PNG of her pose, which the CLI
+writes to a file).
+
+### 4.5 `motions.json`
+
+One file defines everything the cue level can do ([motions.json](../motions.json)): `looks`
+(gaze targets), `cues`, `states`, `tags` (voice tag → cue), and `hooks` (hook event → cue), plus
+`idleClip` and `clipDurations`. A cue:
+
+```json
+"teasing": {
+  "description": "playful teasing, pointing out the user's mistake",
+  "expression": "teasing",
+  "params": { "ParamAngleZ": 6, "ParamEarTilt": 0.3 },
+  "look": "user",
+  "duration": 3
+}
+```
+
+Its keys are `description`, `expression`, `clip`, `params` (an overlay with its own `fade`),
+`look`, and `duration`, after which she returns to `idle`. A state is
+`{ "default": "<option>", "options": { "<option>": { "<param>": value } }, "requires": … }`.
+Cues never change states.
+
+## 5. Parameter arbitration
+
+Per frame, the controller writes parameters before `player.update(dt)`. Layers from low to high;
+a higher layer owns a parameter it writes, so lower layers skip it:
+
+| #   | Layer      | Writes                                                             |
+| --- | ---------- | ------------------------------------------------------------------ |
+| 0   | runtime    | rig defaults, Idle clip, blink, breath, gaze (`behaviors`)         |
+| 1   | states     | outfit, arms, paws, tongue, ears (persistent)                      |
+| 2   | cue        | expression (runtime fade), gesture clip, overlay params (own fade) |
+| 3   | procedural | cursor gaze → `lookAt`, body follow, knee                          |
+| 4   | speech     | `ParamMouthOpenY`, `ParamA…O`, `lipSync` while audio plays         |
+| 5   | direct     | `params` / `timeline` from the direct level, until released        |
+
+How the runtime combines writes (measured against the PSD2Live runtime):
+
+- `setParameter` writes the base value. The Idle clip, expressions, blink, and gaze all apply on
+  top of it, so a direct write of `ParamAngleX = 25` reads back 12.8 during Idle. Base writes also
+  persist after the writer stops. Only persistent states (layer 1) use `setParameter`.
+- The runtime has `p2l_set_parameter_override(rig, index, value, weight)` and
+  `p2l_clear_parameter_overrides(rig)`. An override with weight 1 wins over the Idle clip, an
+  expression, and blink (`ParamEyeLOpen = 1.5` held exactly for 4 s with blinks running); weight
+  0.5 mixes half (`-0.9` over `0` reads `-0.45`); clearing returns to normal blinking at once.
+- Gaze (`lookAt`, behavior 4) is added after overrides: with `lookAt(1, 1)` an override of
+  `ParamAngleX = 25` read 53.9.
+
+So the cue overlay (layer 2), speech (layer 4), and the direct level (layer 5) write overrides,
+with the weight as their fade; the controller merges the layers into one override per parameter
+each frame (highest layer wins, its weight fading over the lower value). While a direct value holds
+a gaze parameter (`ParamAngleX/Y/Z`, `ParamEyeBallX/Y`, `ParamBodyAngle*`), the controller centres
+`lookAt` and turns gaze off, and turns it back on after release. The overrides are an
+undocumented runtime export (no header ships with PSD2Live 3.8.4), so the e2e suite checks them on
+every run.
+
+## 6. Hook reactions
+
+The daemon turns tool and stop events into `{"hook":"<event>"}` (`post_tool_error` when the tool
+reports a failure); `motions.json` `hooks` maps them to cues (`pre_tool` → `focus`,
+`post_tool_error` → `worried`, `stop` → `idle`). The mixer skips a hook cue when hooks are
+switched off (menu or `ui hooks=off`), while she is speaking (voice tags lead then), within 2 s of
+the last one, or, for `pre_tool`, while another cue plays; a repeat of the playing cue extends it.
+`stop` is never rate-limited.
+
+## 7. Security
+
+- Local only: socket 0600 in a 0700 folder, created under umask 177, or a per-user pipe; no TCP
+  port. The renderer is sandboxed with no network: no host name resolves, only `echan:` (and
+  `data:`/`blob:`) requests load, WebRTC may not use direct UDP, and every permission check is
+  refused. The preload's listeners return nothing, so no part of `ipcRenderer` reaches the page.
+- Every command is schema-checked with unknown keys rejected; numeric values are clamped to rig
+  ranges; size, count, and duration limits as above; no `eval`; no file paths in commands (the
+  CLI writes the `snapshot` file, not the app).
+- `define … save` writes only `motions.user.json` in the data folder.
+- Asset URLs are decoded per segment; an encoded `/`, `\`, NUL, `.` or `..` segment is refused.
+  Names from the motion set are looked up as own keys only (`constructor` is not a cue).
+- The copied kyoten hook and plugin CLI find the clone through `<data>/install.json`, and use it
+  only when the file and the clone's files are owned by the user and not group- or
+  world-writable.
+- Trust: the imported model's `p2l.js` is code and runs in the renderer; import only your own
+  exports. On Windows a named pipe can be created first by another local user (the app then exits
+  with an error; a client could reach the impostor). Accepted for a single-user desktop.
+- Not limited (same-user clients only): audio and snapshot request rates, the number of saved
+  cues.

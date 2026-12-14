@@ -1,0 +1,154 @@
+// The tray's Voice model and Voice submenus: model presets whose weights are already on this
+// machine (so a click never starts a large download) and voices with a file for the current
+// engine's codec.
+import { execFile } from 'node:child_process';
+import { closeSync, openSync, readdirSync, readSync } from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { MODEL_PRESETS, OWN_VOICE_NAME, VOICE_PRESETS } from '../voice/config.js';
+
+/**
+ * @typedef {{ name: string, summary: string, active: boolean }} Choice
+ * @typedef {{ model: string, engine: string, voice?: string, voiceFile?: string,
+ *   irodori?: { steps?: number | null } }}
+ *   ActiveConfig
+ */
+
+/** @param {string} p */
+const expandHome = (p) => (p.startsWith('~/') ? path.join(homedir(), p.slice(2)) : p);
+
+/** A model given as a file rather than a `speech models` name. @param {string} model */
+const isFile = (model) => model.includes('/') || model.endsWith('.gguf');
+
+/**
+ * `speech models --json`, or null when speech.cpp is missing or prints something else.
+ * @param {string} speech
+ * @param {(cmd: string, args: string[]) => Promise<{ stdout: string }>} [run]
+ */
+export async function readCatalog(speech, run = promisify(execFile)) {
+  try {
+    const { stdout } = await run(speech, ['models', '--json']);
+    return JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Catalog names that are fetched: `name` when its default type is, and `name:type` for each.
+ * @param {unknown} catalog
+ */
+export function fetchedModels(catalog) {
+  /** @type {Set<string>} */
+  const names = new Set();
+  const models = /** @type {{ models?: unknown }} */ (catalog ?? {}).models;
+  if (!Array.isArray(models)) return names;
+  for (const m of models) {
+    for (const f of m.files ?? []) {
+      if (!f.fetched) continue;
+      names.add(`${m.name}:${f.type}`);
+      if (f.type === m.type) names.add(m.name);
+    }
+  }
+  return names;
+}
+
+/** speech.cpp voice file architectures, by the engine whose codec they hold. */
+const VOICE_ARCH = /** @type {Record<string, 'drama' | 'irodori'>} */ ({
+  'drama3-voice': 'drama',
+  'irodori-tts-voice': 'irodori',
+});
+
+/**
+ * The engine a `.voice.gguf` is for, from its first GGUF key (`general.architecture`, a string);
+ * null when the file is missing, not GGUF, or for another model.
+ * @param {string} file @returns {'drama' | 'irodori' | null}
+ */
+export function voiceCodec(file) {
+  const head = Buffer.alloc(512);
+  let size = 0;
+  try {
+    const fd = openSync(file, 'r');
+    try {
+      size = readSync(fd, head, 0, head.length, 0);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+  /** A GGUF string at [at], with where it ends; null past the bytes read. @param {number} at */
+  const str = (at) => {
+    if (at + 8 > size) return null;
+    const end = at + 8 + Number(head.readBigUInt64LE(at));
+    return end > size ? null : { text: head.toString('utf8', at + 8, end), end };
+  };
+  if (size < 24 || head.toString('latin1', 0, 4) !== 'GGUF') return null;
+  const key = str(24);
+  if (key?.text !== 'general.architecture' || key.end + 4 > size) return null;
+  if (head.readUInt32LE(key.end) !== 8) return null; // 8: string
+  return VOICE_ARCH[str(key.end + 4)?.text ?? ''] ?? null;
+}
+
+/** The `.voice.gguf` files in [dir], or none. @param {string} dir */
+const listVoiceFiles = (dir) => {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+};
+
+/**
+ * @param {{ config: ActiveConfig, catalog: unknown, voiceDir: string,
+ *   exists: (file: string) => boolean, voiceFiles?: () => string[],
+ *   codecOf?: (file: string) => string | null }} options
+ * @returns {{ models: Choice[], voices: Choice[] }}
+ */
+export function voiceChoices({
+  config,
+  catalog,
+  voiceDir,
+  exists,
+  voiceFiles = () => listVoiceFiles(path.join(voiceDir, 'voices')),
+  codecOf = voiceCodec,
+}) {
+  const fetched = fetchedModels(catalog);
+  const steps = config.irodori?.steps ?? null;
+  let activeFound = false;
+  /** @type {Choice[]} */
+  const models = [];
+  for (const [name, preset] of Object.entries(MODEL_PRESETS)) {
+    if (name === 'drama') continue; // alias of drama-3-ja
+    const installed = isFile(preset.model)
+      ? exists(expandHome(preset.model))
+      : fetched.has(preset.model);
+    if (!installed) continue;
+    /** @type {boolean} */
+    const active =
+      !activeFound &&
+      expandHome(preset.model) === expandHome(config.model) &&
+      (preset.steps === null || preset.steps === steps);
+    activeFound ||= active;
+    models.push({ name, summary: preset.summary, active });
+  }
+  const engine = /** @type {'drama' | 'irodori'} */ (config.engine);
+  const voices = Object.entries(VOICE_PRESETS)
+    .filter(([, preset]) => exists(path.join(voiceDir, preset[engine])))
+    .map(([name, preset]) => ({ name, summary: preset.summary, active: name === config.voice }));
+  // Own voices (voice.js import or make): every other file in voices/ made for this codec.
+  const presetFiles = new Set(
+    Object.values(VOICE_PRESETS).flatMap((p) => [p.drama, p.irodori].map((f) => path.basename(f)))
+  );
+  const active = config.voiceFile ? path.resolve(voiceDir, config.voiceFile) : '';
+  for (const file of voiceFiles().sort()) {
+    if (!file.endsWith('.voice.gguf') || presetFiles.has(file)) continue;
+    const full = path.join(voiceDir, 'voices', file);
+    if (codecOf(full) !== engine) continue;
+    const name = file.slice(0, -'.voice.gguf'.length);
+    if (!OWN_VOICE_NAME.test(name)) continue; // `echan voice voice` could not pick it
+    voices.push({ name, summary: `your voice (voices/${file})`, active: full === active });
+  }
+  return { models, voices };
+}

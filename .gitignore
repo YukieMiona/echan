@@ -1,0 +1,11 @@
+node_modules/
+coverage/
+dist/
+test-results/
+playwright-report/
+/model/
+*.p2lrt
+*.wasm
+.DS_Store
+/src/voice/state/
+/src/voice/config.json
