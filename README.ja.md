@@ -14,6 +14,15 @@
 
 設計：[docs/design.md](docs/design.md) · アバターの内部仕様：[docs/avatar.md](docs/avatar.md) · 音声の内部仕様：[docs/voice.md](docs/voice.md)
 
+## デモ
+
+<table>
+  <tr>
+    <td width="50%"><video src="https://github.com/user-attachments/assets/d98ccac8-3421-46ef-9c48-1a7650678da8"></video></td>
+    <td width="50%"><video src="https://github.com/user-attachments/assets/0e7ab030-85e4-409f-b723-8ee714b3c8b0"></video></td>
+  </tr>
+</table>
+
 ## 主な特徴
 
 - **透過・最前面表示の Live2D アバター** — 母音リップシンク、時間指定のセリフ枠、透明部分のクリック透過、ドラッグ移動・リサイズ・トレイ操作、およびエージェントのツール実行中やターン完了時の自動リアクションを備えています。
@@ -174,4 +183,4 @@ gh release create model-v2.3 /tmp/echan-model-2.3.tar.gz -R shino369/echan
 
 ## ライセンス
 
-プログラム本体（デスクトップアプリ、CLI、フック、スキル、モーションセット、テスト、ドキュメント）は MIT ライセンスです。エーちゃんのモデル、イラスト、アプリアイコン（`assets/`）、README プレビュー（`docs/preview.webp`）は対象外であり、ZipZipPipe によるオリジナルキャラクターコンセプトに基づき、shino369 が全著作権を留保します（個人・非商用のローカル利用のみ許可）。Google の公式キャラクターではありません。同梱の Yusei Magic フォント（OFL 1.1）およびインポートされる PSD2Live ランタイム（MIT）は、それぞれのライセンスに従います。詳細は [LICENSE](LICENSE) を参照してください。
+プログラム本体（デスクトップアプリ、CLI、フック、スキル、モーションセット、テスト、ドキュメント）は MIT ライセンスです。エーちゃんのモデル、イラスト、アプリアイコン（`assets/`）、README プレビュー（`docs/preview.webp`）、デモ動画は対象外であり、ZipZipPipe によるオリジナルキャラクターコンセプトに基づき、shino369 が全著作権を留保します（個人・非商用のローカル利用のみ許可）。Google の公式キャラクターではありません。同梱の Yusei Magic フォント（OFL 1.1）およびインポートされる PSD2Live ランタイム（MIT）は、それぞれのライセンスに従います。詳細は [LICENSE](LICENSE) を参照してください。

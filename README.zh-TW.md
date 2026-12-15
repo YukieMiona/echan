@@ -14,6 +14,15 @@
 
 設計文件：[docs/design.md](docs/design.md) · 桌面角色內部架構：[docs/avatar.md](docs/avatar.md) · 語音內部架構：[docs/voice.md](docs/voice.md)。
 
+## 示範
+
+<table>
+  <tr>
+    <td width="50%"><video src="https://github.com/user-attachments/assets/d98ccac8-3421-46ef-9c48-1a7650678da8"></video></td>
+    <td width="50%"><video src="https://github.com/user-attachments/assets/0e7ab030-85e4-409f-b723-8ee714b3c8b0"></video></td>
+  </tr>
+</table>
+
 ## 主要特色
 
 - **透明且永遠置頂的 Live2D 桌面角色** — 支援母音對嘴、定時顯示的對話框、透明區域點擊穿透、拖曳／縮放／系統匣操作，並在代理程式執行工具或完成回合時自動做出反應。
@@ -174,4 +183,4 @@ gh release create model-v2.3 /tmp/echan-model-2.3.tar.gz -R shino369/echan
 
 ## 授權條款
 
-本程式（桌面應用程式、CLI、hook、技能、動作組、測試與文件）採用 MIT 授權條款。E-chan 模型、美術插畫、應用程式圖示（`assets/`）與 README 預覽圖（`docs/preview.webp`）不包含在內：其所有權利皆由 shino369 保留（僅供個人非商業本機使用），角色原型取材自 ZipZipPipe 的原創角色構想，並非 Google 官方角色。隨附的 Yusei Magic 字型（OFL 1.1）與匯入的 PSD2Live 執行階段（MIT）各自保留其原有授權條款。詳見 [LICENSE](LICENSE)。
+本程式（桌面應用程式、CLI、hook、技能、動作組、測試與文件）採用 MIT 授權條款。E-chan 模型、美術插畫、應用程式圖示（`assets/`）、README 預覽圖（`docs/preview.webp`）與示範影片不包含在內：其所有權利皆由 shino369 保留（僅供個人非商業本機使用），角色原型取材自 ZipZipPipe 的原創角色構想，並非 Google 官方角色。隨附的 Yusei Magic 字型（OFL 1.1）與匯入的 PSD2Live 執行階段（MIT）各自保留其原有授權條款。詳見 [LICENSE](LICENSE)。

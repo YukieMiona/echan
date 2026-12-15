@@ -22,6 +22,15 @@ personal-use terms (see [LICENSE](LICENSE)), or import your own
 Design: [docs/design.md](docs/design.md) · Avatar internals: [docs/avatar.md](docs/avatar.md) ·
 Voice internals: [docs/voice.md](docs/voice.md).
 
+## Demo
+
+<table>
+  <tr>
+    <td width="50%"><video src="https://github.com/user-attachments/assets/d98ccac8-3421-46ef-9c48-1a7650678da8"></video></td>
+    <td width="50%"><video src="https://github.com/user-attachments/assets/0e7ab030-85e4-409f-b723-8ee714b3c8b0"></video></td>
+  </tr>
+</table>
+
 ## Highlights
 
 - **Transparent, always-on-top Live2D avatar** — vowel lip sync, timed dialogue box, click-through
@@ -227,7 +236,8 @@ Commit `assets.json` with the release so `fetch` accepts exactly that archive.
 ## License
 
 The program (desktop app, CLI, hooks, skill, motion set, tests, and docs) is MIT. The E-chan model,
-artwork, app icons (`assets/`), and README preview (`docs/preview.webp`) are excluded: all rights
-reserved by shino369 (personal, non-commercial local use only), based on ZipZipPipe's original
-character concept. Not an official character of Google. The bundled Yusei Magic font (OFL 1.1) and
-imported PSD2Live runtime (MIT) keep their own licenses. See [LICENSE](LICENSE).
+artwork, app icons (`assets/`), README preview (`docs/preview.webp`), and demo videos are
+excluded: all rights reserved by shino369 (personal, non-commercial local use only), based on
+ZipZipPipe's original character concept. Not an official character of Google. The bundled Yusei
+Magic font (OFL 1.1) and imported PSD2Live runtime (MIT) keep their own licenses. See
+[LICENSE](LICENSE).
