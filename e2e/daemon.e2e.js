@@ -1,6 +1,6 @@
 // The whole path an agent's hook takes: hook → daemon → (fake engine) → the app.
 import { spawn } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
@@ -17,6 +17,7 @@ let engine;
 /** @type {string[]} */
 const asked = [];
 let voiceDir = '';
+let port = 0;
 
 /** A buzzy 1.5 s tone: loud enough to open her mouth. */
 function tone() {
@@ -51,13 +52,9 @@ test.beforeAll(async () => {
     res.end(tone());
   });
   await new Promise((r) => engine.listen(0, '127.0.0.1', () => r(undefined)));
-  const port = /** @type {import('node:net').AddressInfo} */ (engine.address()).port;
+  port = /** @type {import('node:net').AddressInfo} */ (engine.address()).port;
   voiceDir = path.join(ctx.home, 'voice');
   mkdirSync(voiceDir, { recursive: true });
-  writeFileSync(
-    path.join(voiceDir, 'config.json'),
-    JSON.stringify({ port, style: null, asr: null, verifyTakes: false, leadMs: 0, gapMs: 0 })
-  );
 });
 
 test.afterAll(async () => {
@@ -72,9 +69,15 @@ test.afterAll(async () => {
   await ctx?.app.close();
 });
 
-/** @param {{ voice: boolean, avatar: boolean }} switches */
+/** @param {{ voice: boolean, avatar: boolean, bubble?: boolean, progress?: boolean }} switches */
 const setSwitches = (switches) =>
-  writeFileSync(path.join(ctx.home, 'config.json'), JSON.stringify(switches));
+  writeFileSync(
+    path.join(ctx.home, 'config.json'),
+    JSON.stringify({
+      ...switches,
+      tts: { port, style: null, asr: null, verifyTakes: false, leadMs: 0, gapMs: 0 },
+    })
+  );
 
 /** Runs the hook as Claude Code would. @param {unknown} payload */
 function hook(payload) {
@@ -112,6 +115,88 @@ test('avatar only: tool calls move her, and the reply goes to the dialogue box',
   expect(asked).toEqual([]);
 });
 
+test('avatar menu toggles Speech bubble and Progress notes in the single config.json, and post_tool uses bubble when voice is off', async () => {
+  await request({
+    socketPath: ctx.daemonSock,
+    token: ctx.token,
+    method: 'POST',
+    path: '/v1/stop',
+    json: {},
+  });
+  setSwitches({ voice: false, avatar: true, bubble: true, progress: false });
+  const menuFlags = () =>
+    ctx.app.evaluate(() =>
+      Object.fromEntries(
+        /** @type {any} */ (globalThis)
+          .__echanTray()
+          .filter((/** @type {any} */ i) => /^(Voice|Speech bubble|Progress notes)$/.test(i.label))
+          .map((/** @type {any} */ i) => [i.label, i.checked])
+      )
+    );
+  const clickMenu = (/** @type {string} */ label) =>
+    ctx.app.evaluate(
+      (_e, target) =>
+        /** @type {any} */ (globalThis)
+          .__echanTray()
+          .find((/** @type {any} */ i) => i.label === target)
+          .click(),
+      label
+    );
+
+  await expect.poll(menuFlags, { timeout: 5000 }).toEqual({
+    Voice: false,
+    'Speech bubble': true,
+    'Progress notes': false,
+  });
+
+  // Turn Progress notes ON via the avatar menu and verify post_tool renders in the bubble.
+  await clickMenu('Progress notes');
+  await expect.poll(menuFlags, { timeout: 5000 }).toMatchObject({ 'Progress notes': true });
+  expect(JSON.parse(readFileSync(path.join(ctx.home, 'config.json'), 'utf8')).progress).toBe(true);
+
+  const transcript = path.join(ctx.home, 'claude-progress.jsonl');
+  writeFileSync(
+    transcript,
+    `${JSON.stringify({
+      type: 'assistant',
+      uuid: 'u-prog-1',
+      message: {
+        id: 'm-prog-1',
+        content: [
+          { type: 'text', text: 'テストを確認してるよ。' },
+          { type: 'tool_use', id: 't1', name: 'Bash', input: {} },
+        ],
+      },
+    })}\n`
+  );
+  await hook({
+    hook_event_name: 'PostToolUse',
+    session_id: 'prog-s1',
+    transcript_path: transcript,
+  });
+  await expect.poll(bubbleText, { timeout: 5000 }).toBe('テストを確認してるよ。');
+  expect(asked).toEqual([]);
+
+  // Turn Speech bubble OFF via the avatar menu: persists to config.json, updates UI, never state.json.
+  await clickMenu('Speech bubble');
+  await expect.poll(menuFlags, { timeout: 5000 }).toMatchObject({ 'Speech bubble': false });
+  await expect.poll(async () => (await state()).ui.bubble, { timeout: 5000 }).toBe(false);
+  expect(JSON.parse(readFileSync(path.join(ctx.home, 'config.json'), 'utf8')).bubble).toBe(false);
+  if (existsSync(path.join(ctx.home, 'state.json'))) {
+    const savedState = JSON.parse(readFileSync(path.join(ctx.home, 'state.json'), 'utf8'));
+    expect(savedState.avatar?.ui?.bubble).toBeUndefined();
+  }
+
+  // Re-enable Speech bubble and turn Progress notes back off for subsequent tests.
+  await clickMenu('Speech bubble');
+  await clickMenu('Progress notes');
+  await expect.poll(menuFlags, { timeout: 5000 }).toEqual({
+    Voice: false,
+    'Speech bubble': true,
+    'Progress notes': false,
+  });
+});
+
 test('voice and avatar: the reply is spoken through her, with its line in the box', async () => {
   setSwitches({ voice: true, avatar: true });
   await hook(stop('おはよう、おじさん。', 'b'));
@@ -129,6 +214,11 @@ test('quitting from the CLI turns the avatar off and closes the app', async () =
   });
   await new Promise((r) => child.on('close', r));
   await closed;
-  const { loadSwitches } = await import('../src/shared/settings.js');
-  expect(loadSwitches(path.join(ctx.home, 'config.json'))).toEqual({ voice: true, avatar: false });
+  const { loadFlags } = await import('../src/shared/config.js');
+  expect(loadFlags(path.join(ctx.home, 'config.json'))).toEqual({
+    avatar: false,
+    voice: true,
+    bubble: true,
+    progress: false,
+  });
 });

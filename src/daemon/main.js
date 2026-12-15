@@ -21,8 +21,9 @@ import {
   ensureAuthToken,
   settingsPath,
   socketPath as appSocketPath,
+  statePath,
 } from '../shared/paths.js';
-import { loadSwitches } from '../shared/settings.js';
+import { loadFlags, migrateLegacyConfigSafely } from '../shared/config.js';
 import { loadConfig } from '../voice/config.js';
 import { speakJob } from '../voice/say.js';
 import { engineUp } from '../voice/voice.js';
@@ -96,9 +97,14 @@ async function main() {
     await closeServer?.();
     process.exit(0);
   };
+  const configFile = settingsPath();
+  await migrateLegacyConfigSafely(configFile, {
+    legacyVoiceFile: path.join(VOICE_DIR, 'config.json'),
+    stateFile: statePath(),
+  });
   const daemon = createDaemon({
-    loadSwitches: () => loadSwitches(settingsPath()),
-    loadVoiceConfig: () => loadConfig(VOICE_DIR),
+    loadSwitches: () => loadFlags(configFile),
+    loadVoiceConfig: () => loadConfig(configFile, { voiceDir: VOICE_DIR }),
     engineUp,
     startEngine: () => startEngineCli(),
     speak: speakJob,

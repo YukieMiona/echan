@@ -12,7 +12,7 @@ import {
 import { loadConfig } from '../../src/voice/config.js';
 import { fresh } from '../support.js';
 
-const config = loadConfig(fresh());
+const config = loadConfig(path.join(fresh(), 'config.json'));
 const event = (/** @type {any} */ e) =>
   /** @type {any} */ ({ harness: 'claude', session: null, ...e });
 
@@ -76,6 +76,20 @@ describe('bubbleLines', () => {
 
   it('gives nothing for a reply with nothing to say', async () => {
     expect(await bubbleLines('```js\nx()\n```', config, deps)).toEqual([]);
+  });
+  it('keeps progress bubbles on the fast direct path without calling the LLM writer', async () => {
+    const parts = vi.fn();
+    const longProgress = 'テストを確認してるよ。'.repeat(12);
+    const lines = await bubbleLines(longProgress, config, {
+      harness: 'codex',
+      log: () => {},
+      parts,
+      progress: true,
+    });
+    expect(parts).not.toHaveBeenCalled();
+    expect(lines.length).toBeGreaterThan(0);
+    expect(lines.length).toBeLessThanOrEqual(2);
+    expect(lines.map((l) => l.text).join('').length).toBeLessThanOrEqual(BUBBLE_CHARS);
   });
 });
 

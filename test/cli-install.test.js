@@ -147,14 +147,16 @@ describe('echan uninstall', () => {
 });
 
 describe('echan setup', () => {
-  it('records the clone, copies a voice config, and lists checks with fixes', async () => {
+  it('records the clone, imports a voice config into config.json, and lists checks with fixes', async () => {
     const root = fresh();
+    const configFile = path.join(root, 'data', 'config.json');
     mkdirSync(path.join(root, 'src', 'voice'), { recursive: true });
     const voice = path.join(root, 'kyoten-voice.json');
-    writeFileSync(voice, '{"voice":"echan-calm"}');
+    writeFileSync(voice, JSON.stringify({ voice: 'echan-calm', progress: true }));
     const electron = fakeElectron(root);
     const t = io({
       root,
+      settingsFile: configFile,
       setupOptions: {
         has: () => false,
         resolve: () => electron,
@@ -163,9 +165,10 @@ describe('echan setup', () => {
       },
     });
     expect(await main(['setup', '--voice-config', voice], t.deps)).toBe(0);
-    expect(readFileSync(path.join(root, 'src', 'voice', 'config.json'), 'utf8')).toBe(
-      '{"voice":"echan-calm"}'
-    );
+    expect(JSON.parse(readFileSync(configFile, 'utf8'))).toEqual({
+      progress: true,
+      tts: { voice: 'echan-calm' },
+    });
     expect(t.out).toContain('✓ Node.js 24 or later: found 24.1.0');
     expect(t.out.find((l) => l.startsWith('✗ ffplay'))).toMatch(/Fix: brew install ffmpeg/);
     expect(t.out.find((l) => l.startsWith('✗ voice engine'))).toMatch(/docs\/voice\.md/);
@@ -175,9 +178,72 @@ describe('echan setup', () => {
     expect(t.out[1]).toMatch(/^kept .*config\.json/);
   });
 
-  it('fails when Node or the dependencies are missing', () => {
+  it('migrates a legacy src/voice/config.json during setup', async () => {
     const root = fresh();
-    const { checks } = setup({
+    const configFile = path.join(root, 'data', 'config.json');
+    const legacy = path.join(root, 'src', 'voice', 'config.json');
+    mkdirSync(path.join(root, 'src', 'voice'), { recursive: true });
+    writeFileSync(
+      legacy,
+      JSON.stringify({ model: 'irodori-tts-v5', voice: 'echan', progress: true })
+    );
+    let legacyAtStop = false;
+    const stopDaemon = vi.fn(async () => {
+      legacyAtStop = existsSync(legacy);
+      return true;
+    });
+    const { notes, migratedVoice } = await setup({
+      root,
+      installFile: path.join(root, 'i.json'),
+      configFile,
+      stateFile: path.join(root, 'data', 'state.json'),
+      modelDir: root,
+      has: () => true,
+      resolve: () => fakeElectron(root),
+      stopDaemon,
+    });
+    expect(migratedVoice).toBe(true);
+    expect(stopDaemon).toHaveBeenCalledOnce();
+    expect(legacyAtStop).toBe(true);
+    expect(existsSync(legacy)).toBe(false);
+    expect(notes.some((n) => n.startsWith('migrated '))).toBe(true);
+    expect(JSON.parse(readFileSync(configFile, 'utf8'))).toEqual({
+      progress: true,
+      tts: { model: 'irodori-tts-v5', voice: 'echan' },
+    });
+  });
+
+  it('refuses missing, malformed, or non-object --voice-config without writing config.json', async () => {
+    const root = fresh();
+    const configFile = path.join(root, 'data', 'config.json');
+    const base = {
+      root,
+      installFile: path.join(root, 'i.json'),
+      configFile,
+      stateFile: path.join(root, 'data', 'state.json'),
+      modelDir: root,
+      has: () => true,
+      resolve: () => fakeElectron(root),
+    };
+
+    const missing = path.join(root, 'typo.json');
+    await expect(setup({ ...base, voiceConfig: missing })).rejects.toThrow(/typo\.json/);
+    expect(existsSync(configFile)).toBe(false);
+
+    const badJson = path.join(root, 'bad.json');
+    writeFileSync(badJson, '{not-json');
+    await expect(setup({ ...base, voiceConfig: badJson })).rejects.toThrow(/bad\.json/);
+    expect(existsSync(configFile)).toBe(false);
+
+    const nonObj = path.join(root, 'arr.json');
+    writeFileSync(nonObj, '[1,2]');
+    await expect(setup({ ...base, voiceConfig: nonObj })).rejects.toThrow(/arr\.json/);
+    expect(existsSync(configFile)).toBe(false);
+  });
+
+  it('fails when Node or the dependencies are missing', async () => {
+    const root = fresh();
+    const { checks } = await setup({
       root,
       installFile: path.join(root, 'install.json'),
       modelDir: root,
@@ -205,7 +271,7 @@ describe('echan setup', () => {
 
   it.skipIf(process.platform === 'win32')(
     'drops group and other write bits from the files hooks run (umask 0002)',
-    () => {
+    async () => {
       const root = fresh();
       const files = [
         ['src', 'daemon', 'main.js'],
@@ -217,21 +283,25 @@ describe('echan setup', () => {
         chmodSync(file, 0o664);
       }
       const options = { root, installFile: path.join(root, 'i.json'), modelDir: root };
-      const { notes } = setup(options);
+      const { notes } = await setup(options);
       for (const file of files) expect(statSync(file).mode & 0o777).toBe(0o644);
       expect(notes.filter((n) => n.startsWith('made '))).toHaveLength(2);
-      expect(setup(options).notes.filter((n) => n.startsWith('made '))).toHaveLength(0);
+      expect((await setup(options)).notes.filter((n) => n.startsWith('made '))).toHaveLength(0);
     }
   );
 
-  it('uses the real Node runtime by default', () => {
+  it('uses the real Node runtime by default', async () => {
     const root = fresh();
-    const { checks } = setup({ root, installFile: path.join(root, 'i.json'), modelDir: root });
+    const { checks } = await setup({
+      root,
+      installFile: path.join(root, 'i.json'),
+      modelDir: root,
+    });
     expect(checks[0].ok).toBe(true);
     expect(checks[0].detail).toBe(`found ${process.versions.node}`);
   });
 
-  it('checks the resolved Electron package for its downloaded binary', () => {
+  it('checks the resolved Electron package for its downloaded binary', async () => {
     const root = fresh();
     const entry = fakeElectron(root, false);
     const options = {
@@ -241,7 +311,7 @@ describe('echan setup', () => {
       has: () => true,
       resolve: () => entry,
     };
-    const missing = setup(options);
+    const missing = await setup(options);
     expect(missing.checks[1]).toMatchObject({
       name: 'dependencies',
       ok: false,
@@ -249,6 +319,6 @@ describe('echan setup', () => {
       fix: 'pnpm exec install-electron (in the clone)',
     });
     writeFileSync(path.join(path.dirname(entry), 'path.txt'), 'electron.exe');
-    expect(setup(options).checks[1]).toMatchObject({ ok: true, detail: 'installed' });
+    expect((await setup(options)).checks[1]).toMatchObject({ ok: true, detail: 'installed' });
   });
 });
