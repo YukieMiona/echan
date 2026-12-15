@@ -47,6 +47,10 @@ node cli/echan.js install        # hooks and skill for Claude Code, Codex, agy
 
 <a id="bring-your-own-model-and-voice"></a>
 
+## 指令列表
+
+`node cli/echan.js help` 會列出所有指令，`node cli/echan.js voice help` 會列出語音引擎的指令。[docs/cli.md](docs/cli.md) 收錄了兩者，內容由這些說明自動產生（`pnpm docs:cli`）。在 kyoten 工作區中，請以 `pnpm plugin run echan <command>` 執行。
+
 ## 匯入自訂模型與語音
 
 你可以不執行 `fetch`，改為匯入任意 [live2d-from-image](https://github.com/shino369/live2d-from-image) 產生的單檔 WebGL 預覽器：
@@ -121,6 +125,8 @@ node cli/echan.js uninstall --scope global
 
 `install` 在修改任何檔案前都會先建立備份（`<file>.echan-backup-<time>`），遇到無效的 JSON 檔案會保持原樣不修改，而 `uninstall` 只會移除 echan 自己的設定項目與技能複本。
 
+安裝的 hook 會從 clone 執行 `hooks/echan/hook.js`，因此在 clone 中執行 `git pull` 與 `pnpm install` 即可更新。技能是複本，若要更新請再次執行 `install`。
+
 在 [kyoten](https://github.com/shino369/kyoten) 工作區（含有 `.kyoten/` 資料夾的目錄）中，請改以 kyoten 外掛的方式加入 echan（見下節）：`install` 會先顯示警告，僅在確認或加上 `--yes` 時才會安裝於該處。
 
 桌面角色開啟時，每次提示詞也會附帶提醒代理程式可讓她執行的動作：以單行方式列出目前作用中動作組（優先採用模型專屬的 `motions.json`，否則使用儲存庫預設值）的動作提示名稱與狀態選項、`cue`、`state`、`text` 與 `params` 指令，以及用來查詢這些項目的 `cues` 與 `rig` 指令（在 Claude Code 與 Codex 中為 `UserPromptSubmit`，在 agy 中為每回合首次的 `PreInvocation`）。
@@ -130,12 +136,15 @@ node cli/echan.js uninstall --scope global
 ```bash
 pnpm plugin add --url shino369/echan --hook echan --skill echan   # or --dir <echan>
 pnpm plugin run echan setup --clone <dir>   # an existing clone, or where to clone it
+pnpm plugin run echan fetch                 # the E-chan model (verified against assets.json)
 pnpm plugin run echan voice on              # and/or avatar on
 ```
 
 kyoten 會自行將 hook 串接至其管理的各個 CLI，因此在此路徑下 `install` 會拒絕執行。提示詞提醒會透過 kyoten 的 `prompt` 外掛事件傳遞，並指示代理程式使用 `pnpm plugin run echan <command>`；若 kyoten 版本過舊而尚未支援該事件，將會拒絕載入 `hook.json`，請先更新 kyoten。
 
 此 hook 採靜默且失敗開放（fail-open）設計，約在 60 ms 內就會返回。技能則會教導代理程式如何透過 `pnpm plugin run echan <command>` 執行桌面角色指令。
+
+外掛只會複製 hook 與技能；應用程式、daemon 與語音引擎都從 clone 執行。要更新時，請在 clone 中執行 `git pull` 與 `pnpm install`。若也要更新複製的檔案，請先執行 `pnpm plugin remove --hook echan --skill echan`，再重新執行 `plugin add` 那一行。
 
 ## Windows 注意事項
 

@@ -62,6 +62,12 @@ node cli/echan.js install        # hooks and skill for Claude Code, Codex, agy
 and SHA-256 against [assets.json](assets.json). The model is for personal, non-commercial local use
 only; see [LICENSE](LICENSE).
 
+## Commands
+
+`node cli/echan.js help` lists every command, and `node cli/echan.js voice help` the engine
+commands. [docs/cli.md](docs/cli.md) has both, generated from that help (`pnpm docs:cli`). In a
+kyoten workspace, run them as `pnpm plugin run echan <command>`.
+
 ## Bring your own model and voice
 
 Import any [live2d-from-image](https://github.com/shino369/live2d-from-image) single-file WebGL
@@ -150,6 +156,9 @@ node cli/echan.js uninstall --scope global
 Every file `install` edits is backed up first (`<file>.echan-backup-<time>`), invalid JSON is left
 untouched, and `uninstall` removes only echan's own entries and skill copy.
 
+The installed hooks run `hooks/echan/hook.js` from the clone, so `git pull` and `pnpm install` in
+the clone update them. The skill is a copy: run `install` again to refresh it.
+
 In a [kyoten](https://github.com/shino369/kyoten) workspace (a folder with `.kyoten/`), add echan
 as a kyoten plugin instead (below):
 `install` warns first and installs there only when you confirm or pass `--yes`.
@@ -164,6 +173,7 @@ clone's), the `cue`, `state`, `text`, and `params` commands, and `cues` and `rig
 ```bash
 pnpm plugin add --url shino369/echan --hook echan --skill echan   # or --dir <echan>
 pnpm plugin run echan setup --clone <dir>   # an existing clone, or where to clone it
+pnpm plugin run echan fetch                 # the E-chan model (verified against assets.json)
 pnpm plugin run echan voice on              # and/or avatar on
 ```
 
@@ -173,6 +183,10 @@ version older than that event rejects `hook.json`, so update kyoten first.
 
 The hook is silent and fail-open, and returns in about 60 ms. The skill teaches agents the avatar
 commands, run as `pnpm plugin run echan <command>`.
+
+The plugin copies only the hook and the skill; the app, the daemon, and the voice engine run from
+the clone. To update, run `git pull` and `pnpm install` in the clone. To refresh the copies too, run
+`pnpm plugin remove --hook echan --skill echan`, then the `plugin add` line again.
 
 ## Windows notes
 

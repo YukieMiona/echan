@@ -47,6 +47,10 @@ node cli/echan.js install        # hooks and skill for Claude Code, Codex, agy
 
 <a id="bring-your-own-model-and-voice"></a>
 
+## コマンド一覧
+
+`node cli/echan.js help` ですべてのコマンドを、`node cli/echan.js voice help` で音声エンジンのコマンドを表示します。両方を [docs/cli.md](docs/cli.md) にまとめてあり、このヘルプから生成しています（`pnpm docs:cli`）。kyoten ワークスペースでは `pnpm plugin run echan <command>` として実行します。
+
 ## 独自のモデルと音声を使う
 
 `fetch` を実行する代わりに、[live2d-from-image](https://github.com/shino369/live2d-from-image) で作成した任意の単一ファイル WebGL ビューアーをインポートできます。
@@ -121,6 +125,8 @@ node cli/echan.js uninstall --scope global
 
 `install` が編集するファイルはすべて事前にバックアップされ（`<file>.echan-backup-<time>`）、不正な JSON はそのまま残されます。また、`uninstall` は echan 自身の設定項目とスキルのコピーのみを削除します。
 
+インストールされたフックはクローンの `hooks/echan/hook.js` を実行するため、クローンで `git pull` と `pnpm install` を実行すれば更新されます。スキルはコピーなので、更新するには `install` をもう一度実行してください。
+
 [kyoten](https://github.com/shino369/kyoten) ワークスペース（`.kyoten/` があるフォルダー）では、代わりに kyoten プラグインとして echan を追加してください（後述）。`install` はまず警告を出し、確認するか `--yes` を指定した場合のみインストールを実行します。
 
 アバターがオンの間は、各プロンプトでもエージェントがエーちゃんにさせられる操作を通知します。現在有効なモーションセット（モデル独自の `motions.json`、なければクローン側のもの）のキュー名と状態オプション、`cue`・`state`・`text`・`params` コマンド、およびそれらを確認する `cues`・`rig` を 1 行で提示します（Claude Code と Codex では `UserPromptSubmit`、agy ではターンの最初の `PreInvocation`）。
@@ -130,12 +136,15 @@ node cli/echan.js uninstall --scope global
 ```bash
 pnpm plugin add --url shino369/echan --hook echan --skill echan   # or --dir <echan>
 pnpm plugin run echan setup --clone <dir>   # an existing clone, or where to clone it
+pnpm plugin run echan fetch                 # the E-chan model (verified against assets.json)
 pnpm plugin run echan voice on              # and/or avatar on
 ```
 
 kyoten 自身が各 CLI にフックを接続するため、この構成では `install` は実行を拒否します。プロンプト時の通知は kyoten の `prompt` プラグインイベント経由で行われ、`pnpm plugin run echan <command>` の形式でコマンドを案内します。このイベントに対応していない古いバージョンの kyoten では `hook.json` が拒否されるため、先に kyoten を更新してください。
 
 フックは静かに動作するフェイルオープン設計で、約 60 ms で終了します。スキルはエージェントにアバター操作コマンド（`pnpm plugin run echan <command>` として実行）の使い方を教えます。
+
+プラグインがコピーするのはフックとスキルだけで、アプリ、デーモン、音声エンジンはクローンから動きます。更新するには、クローンで `git pull` と `pnpm install` を実行します。コピーも更新する場合は、`pnpm plugin remove --hook echan --skill echan` の後に `plugin add` の行をもう一度実行してください。
 
 ## Windows での注意点
 
