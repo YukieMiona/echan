@@ -13,8 +13,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { migrateLegacyConfigSafely, updateTtsConfig } from '../shared/config.js';
+import { voiceCodec } from '../main/voices.js';
 import { isObject } from '../shared/motions.js';
-import { settingsPath, statePath } from '../shared/paths.js';
+import { settingsPath, statePath, userVoicesDir } from '../shared/paths.js';
 import {
   DEFAULTS,
   MODEL_PRESETS,
@@ -35,6 +36,12 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DIR = process.env.ECHAN_VOICE_DIR ? path.resolve(process.env.ECHAN_VOICE_DIR) : HERE;
 const STATE_DIR = path.join(DIR, 'state');
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
+/** Resolved path with Windows case folded, for path comparisons. @param {string} p */
+const normPath = (p) => {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+};
 
 /** @typedef {import('./config.js').VoiceConfig} VoiceConfig */
 
@@ -451,10 +458,16 @@ export function parseImportArgs(argv) {
   let lufs;
   let keepLoudness = false;
   let use = false;
+  let literal = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--transcript' && argv[i + 1] !== undefined) {
+    if (!literal && arg === '--') {
+      literal = true;
+    } else if (literal || !arg.startsWith('-')) {
+      if (!audioPath) audioPath = arg;
+      else throw new Error(`unexpected argument for import: ${arg}`);
+    } else if (arg === '--transcript' && argv[i + 1] !== undefined) {
       transcript = argv[++i];
     } else if (arg === '--transcript-file' && argv[i + 1] !== undefined) {
       transcriptFile = argv[++i];
@@ -471,10 +484,6 @@ export function parseImportArgs(argv) {
       use = true;
     } else if (arg.startsWith('-')) {
       throw new Error(`unknown option for import: ${arg}`);
-    } else if (!audioPath) {
-      audioPath = arg;
-    } else {
-      throw new Error(`unexpected argument for import: ${arg}`);
     }
   }
   if (!audioPath) {
@@ -492,10 +501,23 @@ export function parseImportArgs(argv) {
     .basename(audioPath, path.extname(audioPath))
     .replace(/[^A-Za-z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '');
-  const resolvedName = (name ?? (stem || 'custom')).trim();
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(resolvedName)) {
+  const explicit = name !== undefined;
+  let resolvedName = (name ?? (stem || 'custom')).trim();
+  if (!explicit) {
+    resolvedName = resolvedName.slice(0, 80);
+    if (Object.hasOwn(VOICE_PRESETS, resolvedName.toLowerCase())) {
+      resolvedName = `${resolvedName.slice(0, 80 - '-custom'.length)}-custom`;
+    }
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(resolvedName)) {
     throw new Error(
-      `invalid voice name "${resolvedName}": use letters, digits, hyphens, or underscores`
+      `invalid voice name "${resolvedName}": use letters, digits, hyphens, or underscores (max 80)`
+    );
+  }
+  const preset = resolvedName.toLowerCase();
+  if (Object.hasOwn(VOICE_PRESETS, preset)) {
+    throw new Error(
+      `invalid voice name "${resolvedName}": it matches the built-in preset "${preset}"\nFix: pass another --name (e.g. ${resolvedName}-custom)`
     );
   }
   return {
@@ -540,6 +562,16 @@ export function importArgs(
 }
 
 /**
+ * Where `voice import` writes the voice file: `--out`, else `<name>.voice.gguf` in the user's
+ * voices folder (`<dataDir>/models/voices/`).
+ * @param {{ name: string, out?: string }} parsed
+ * @param {string} [voices]
+ */
+export function importOutPath(parsed, voices = userVoicesDir()) {
+  return path.resolve(parsed.out ?? path.join(voices, `${parsed.name}.voice.gguf`));
+}
+
+/**
  * Merge `{ voice, voiceFile }` into `tts` in `<dataDir>/config.json` without losing existing
  * settings. Paths inside `dir` (`src/voice/`) are saved as relative POSIX paths.
  *
@@ -580,16 +612,22 @@ export function parseModelOptions(argv, options = {}) {
   let steps;
 
   /**
+   * @param {string | undefined} val
+   * @param {string} flag
+   * @param {string} message
+   */
+  const checkValue = (val, flag, message) => {
+    if (val === undefined || !val.trim() || val.startsWith('-')) throw new Error(message);
+    if (/[\p{Cc}]/u.test(val)) throw new Error(`${flag} must not contain control characters`);
+    return val;
+  };
+  /**
    * @param {number} idx
    * @param {string} flag
    * @param {string} message
    */
   const takeValue = (idx, flag, message) => {
-    const val = argv[idx + 1];
-    if (val === undefined || !val.trim() || val.startsWith('-')) {
-      throw new Error(message ?? `${flag} requires a value`);
-    }
-    return val;
+    return checkValue(argv[idx + 1], flag, message ?? `${flag} requires a value`);
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -602,13 +640,20 @@ export function parseModelOptions(argv, options = {}) {
       );
       i += 1;
     } else if (arg.startsWith('--model=')) {
-      model = arg.slice('--model='.length);
+      model = checkValue(
+        arg.slice('--model='.length),
+        '--model',
+        '--model requires a preset name, catalog name, or .gguf path'
+      );
     } else if (arg === '--device') {
       device = takeValue(i, '--device', '--device requires a device name');
       i += 1;
     } else if (arg.startsWith('--device=')) {
-      device = arg.slice('--device='.length);
-      if (!device.trim()) throw new Error('--device requires a device name');
+      device = checkValue(
+        arg.slice('--device='.length),
+        '--device',
+        '--device requires a device name'
+      );
     } else if (arg === '--steps') {
       steps = parseStepsValue(
         takeValue(i, '--steps', '--steps requires a positive integer or "default"')
@@ -690,13 +735,18 @@ function updateVoiceTts(configPath, updater, files) {
 
 /**
  * Write a voice to `tts` in `<dataDir>/config.json` (`voice.js voice <name>`): a preset, or an own
- * voice whose file is `voices/<name>.voice.gguf`. A preset drops a built-in or voices/ `voiceFile`
- * so loadConfig picks the preset's file for the engine; a custom `voiceFile` elsewhere is kept (it
+ * voice whose file is `voices/<name>.voice.gguf` or `<name>.voice.gguf` in the voices folder
+ * (`userVoicesDir`, `<dataDir>/models/voices/`). A preset drops a built-in, voices/, or
+ * imported-voices `voiceFile` so
+ * loadConfig picks the preset's file for the engine; a custom `voiceFile` elsewhere is kept (it
  * still wins) and reported.
  *
  * @param {string} dir
  * @param {string} name
- * @param {{ fs?: Pick<typeof fs, 'readFileSync' | 'writeFileSync'> & Partial<Pick<typeof fs, 'existsSync'>>, configFile?: string }} [deps]
+ * @param {{
+ *   fs?: Pick<typeof fs, 'readFileSync' | 'writeFileSync'> & Partial<Pick<typeof fs, 'existsSync'>>,
+ *   configFile?: string, userVoicesDir?: string, codecOf?: (file: string) => string | null
+ * }} [deps]
  * @returns {{ voice: string, customVoiceFile: string | null }}
  */
 export function applyVoicePreset(dir, name, deps = {}) {
@@ -705,20 +755,62 @@ export function applyVoicePreset(dir, name, deps = {}) {
   const voice = name.trim().toLowerCase();
   if (!Object.hasOwn(VOICE_PRESETS, voice)) {
     const own = name.trim();
-    const file = `voices/${own}.voice.gguf`;
-    if (
-      OWN_VOICE_NAME.test(own) &&
-      (files?.existsSync ?? fs.existsSync)(path.join(dir, 'voices', `${own}.voice.gguf`))
-    ) {
-      updateVoiceTts(configPath, (cur) => ({ ...cur, voice: own, voiceFile: file }), files);
-      return { voice: own, customVoiceFile: null };
+    const exists = files?.existsSync ?? fs.existsSync;
+    if (OWN_VOICE_NAME.test(own)) {
+      const voicesFile = path.join(dir, 'voices', `${own}.voice.gguf`);
+      const library = path.join(deps.userVoicesDir ?? userVoicesDir(), `${own}.voice.gguf`);
+      /** @type {{ file: string, stored: string }[]} */
+      const candidates = [];
+      if (exists(voicesFile)) {
+        candidates.push({ file: voicesFile, stored: `voices/${own}.voice.gguf` });
+      }
+      if (library !== voicesFile && exists(library)) {
+        candidates.push({ file: library, stored: library.replaceAll('\\', '/') });
+      }
+      if (candidates.length) {
+        /** @type {any} */
+        let raw;
+        try {
+          const text = files
+            ? String(files.readFileSync(configPath, 'utf8'))
+            : fs.readFileSync(configPath, 'utf8');
+          raw = JSON.parse(text);
+        } catch {
+          raw = {};
+        }
+        const tts = isObject(raw) && isObject(raw.tts) ? raw.tts : {};
+        const engine = detectEngine(
+          typeof tts.model === 'string' ? tts.model : DEFAULTS.model,
+          typeof tts.engine === 'string' ? tts.engine : undefined
+        );
+        const codecOf = deps.codecOf ?? voiceCodec;
+        const match = candidates.find((c) => codecOf(c.file) === engine);
+        if (!match) {
+          const codec = codecOf(candidates[0].file);
+          throw new Error(
+            `voice "${own}" is for ${codec ?? 'another engine'}, not the current ${engine} engine\nFix: switch the engine/model first (echan voice model <preset>) or use a ${engine} voice file`
+          );
+        }
+        updateVoiceTts(
+          configPath,
+          (cur) => ({ ...cur, voice: own, voiceFile: match.stored }),
+          files
+        );
+        return { voice: own, customVoiceFile: null };
+      }
     }
     throw new Error(
-      `unknown voice "${name}" (presets: ${Object.keys(VOICE_PRESETS).join(', ')}, or a file in voices/); for a voice of your own, run voice.js import or voice.js make`
+      `unknown voice "${name}" (presets: ${Object.keys(VOICE_PRESETS).join(', ')}, or a file in voices/ or models/voices/); for a voice of your own, run voice.js import or voice.js make`
     );
   }
   /** @type {string | null} */
   let customVoiceFile = null;
+  const voicesDir = normPath(deps.userVoicesDir ?? userVoicesDir());
+  /** @param {string} existing @returns {boolean} */
+  const ownVoiceFile = (existing) =>
+    DEFAULT_VOICE_FILES.has(existing) ||
+    /^voices\/[^/]+$/.test(existing) ||
+    normPath(path.dirname(path.resolve(dir, existing))) === voicesDir;
   updateVoiceTts(
     configPath,
     (cur) => {
@@ -726,8 +818,7 @@ export function applyVoicePreset(dir, name, deps = {}) {
       const next = { ...cur, voice };
       const existing =
         typeof next.voiceFile === 'string' ? next.voiceFile.replaceAll('\\', '/') : null;
-      if (existing && (DEFAULT_VOICE_FILES.has(existing) || /^voices\/[^/]+$/.test(existing)))
-        delete next.voiceFile;
+      if (existing && ownVoiceFile(existing)) delete next.voiceFile;
       else if (existing) customVoiceFile = existing;
       return next;
     },
@@ -794,19 +885,65 @@ export function asrLines(config) {
 }
 
 /**
- * Format the voice preset list for `voice.js voice`.
+ * Format the voice preset list for `voice.js voice`, plus the own voice files under `voices/`
+ * and the imported-voices folder when those folder paths are given.
  *
  * @param {VoiceConfig} config
+ * @param {{
+ *   voiceDir?: string, userVoicesDir?: string, readdir?: (dir: string) => string[],
+ *   codecOf?: (file: string) => string | null
+ * }} [deps]
  * @returns {string[]}
  */
-export function voicePresetLines(config) {
-  return [
+export function voicePresetLines(config, deps = {}) {
+  const lines = [
     `active: ${config.voice} (${config.engine}, ${config.voiceFile})`,
     'presets (pass to `voice.js voice <name>`):',
     ...Object.entries(VOICE_PRESETS).map(
       ([key, info]) => `${key === config.voice ? '*' : ' '} ${key.padEnd(18)} ${info.summary}`
     ),
   ];
+  if (!deps.voiceDir && !deps.userVoicesDir) return lines;
+  /** @param {string} d @returns {string[]} */
+  const readdir =
+    deps.readdir ??
+    ((d) => {
+      try {
+        return fs.readdirSync(d);
+      } catch {
+        return [];
+      }
+    });
+  const presetFiles = new Set(
+    Object.values(VOICE_PRESETS).flatMap((p) =>
+      [p.drama, p.irodori].map((f) => path.basename(f).toLowerCase())
+    )
+  );
+  const active = config.voiceFile
+    ? normPath(path.resolve(deps.voiceDir ?? DIR, config.voiceFile))
+    : '';
+  const codecOf = deps.codecOf ?? voiceCodec;
+  const seen = new Set(Object.keys(VOICE_PRESETS).map((name) => name.toLowerCase()));
+  /** @type {string[]} */
+  const own = [];
+  /** @param {string} folder @param {string} where */
+  const add = (folder, where) => {
+    for (const file of readdir(folder).sort()) {
+      if (!file.endsWith('.voice.gguf') || presetFiles.has(file.toLowerCase())) continue;
+      const full = path.join(folder, file);
+      if (codecOf(full) !== config.engine) continue;
+      const name = file.slice(0, -'.voice.gguf'.length);
+      const lower = name.toLowerCase();
+      if (!OWN_VOICE_NAME.test(name) || seen.has(lower)) continue;
+      seen.add(lower);
+      const mark = normPath(full) === active ? '*' : ' ';
+      own.push(`${mark} ${name.padEnd(18)} your voice (${where}/${file})`);
+    }
+  };
+  if (deps.voiceDir) add(path.join(deps.voiceDir, 'voices'), 'voices');
+  if (deps.userVoicesDir) add(deps.userVoicesDir, 'models/voices');
+  if (own.length) lines.push('own voices (pass to `voice.js voice <name>`):', ...own);
+  return lines;
 }
 
 /**
@@ -1083,6 +1220,7 @@ function sayNow(requests, reply, harness = 'claude') {
   return (
     spawnSync(process.execPath, [path.join(HERE, 'say.js'), job], {
       stdio: 'inherit',
+      windowsHide: true,
     }).status ?? 1
   );
 }
@@ -1187,7 +1325,9 @@ async function main() {
   }
   if (command === 'voice') {
     if (rest.length === 0) {
-      console.log(voicePresetLines(config).join('\n'));
+      console.log(
+        voicePresetLines(config, { voiceDir: DIR, userVoicesDir: userVoicesDir() }).join('\n')
+      );
       return 0;
     }
     const prev = config;
@@ -1296,8 +1436,7 @@ async function main() {
       console.error(`audio file not found: ${audioPath}`);
       return 1;
     }
-    const voicesDir = path.dirname(config.voiceFile);
-    const outPath = path.resolve(parsed.out ?? path.join(voicesDir, `${parsed.name}.voice.gguf`));
+    const outPath = importOutPath(parsed);
     const { wavPath, cleanup } = ensureWav(audioPath, config.engine === 'irodori' ? 48000 : 44100);
     try {
       let transcript = '';
@@ -1332,7 +1471,13 @@ async function main() {
         lufs: parsed.lufs,
         keepLoudness: parsed.keepLoudness,
       });
-      const status = spawnSync(cmd, args, { stdio: 'inherit' }).status ?? 1;
+      const res = spawnSync(cmd, args, { stdio: 'inherit', windowsHide: true });
+      if (res.error) {
+        throw new Error(
+          `could not run ${cmd}: ${res.error.message}\nFix: install speech.cpp or fix "speech" in config.json (docs/voice.md)`
+        );
+      }
+      const status = res.status ?? 1;
       if (status !== 0) return status;
       console.log(`voice file created: ${outPath}`);
       if (parsed.use) {
@@ -1345,8 +1490,11 @@ async function main() {
           { configFile }
         );
         console.log(
-          `config.json updated: voice="${applied.voice}", voiceFile="${applied.voiceFile}"\nreload engine: node voice.js off && node voice.js on`
+          `config.json updated: voice="${applied.voice}", voiceFile="${applied.voiceFile}"`
         );
+        // The file was just (re)written, so reload even when voice and voiceFile are unchanged.
+        const next = loadConfig(configFile, { voiceDir: DIR });
+        await reloadIfUp(next, true);
       } else {
         const rel = path.relative(DIR, outPath);
         const shown =
@@ -1366,7 +1514,13 @@ async function main() {
     if (rest[0] === '--pick') {
       const [cmd, args] = pickArgs(config, Number(rest[1]));
       fs.mkdirSync(path.dirname(config.voiceFile), { recursive: true });
-      const status = spawnSync(cmd, args, { stdio: 'inherit' }).status ?? 1;
+      const res = spawnSync(cmd, args, { stdio: 'inherit', windowsHide: true });
+      if (res.error) {
+        throw new Error(
+          `could not run ${cmd}: ${res.error.message}\nFix: install speech.cpp or fix "speech" in config.json (docs/voice.md)`
+        );
+      }
+      const status = res.status ?? 1;
       if (status === 0) {
         console.log(`voice file: ${config.voiceFile}\nreload it: voice.js off && voice.js on`);
       }
@@ -1401,7 +1555,7 @@ async function main() {
 }
 
 /** Commands that start, stop, or restart the engine: one at a time (withEngineLock). */
-const ENGINE_COMMANDS = new Set(['on', 'off', 'model', 'voice', 'asr', '--model']);
+const ENGINE_COMMANDS = new Set(['on', 'off', 'model', 'voice', 'asr', 'import', '--model']);
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const command = (process.argv[2] ?? '').split('=')[0];

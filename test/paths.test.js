@@ -5,13 +5,18 @@ import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   authTokenPath,
+  avatarsDir,
   dataDir,
   ensureAuthToken,
   modelDir,
+  modelsDir,
+  normPath,
   readAuthToken,
+  samePath,
   socketPath,
   statePath,
   userMotionsPath,
+  userVoicesDir,
   validAuthToken,
 } from '../src/shared/paths.js';
 import { fresh } from './support.js';
@@ -74,6 +79,16 @@ describe('socketPath', () => {
   });
 });
 
+describe('samePath', () => {
+  it('compares resolved paths case-insensitively on Windows only', () => {
+    expect(samePath('C:/Data/Models/A', 'c:\\data\\models\\a', 'win32')).toBe(true);
+    expect(samePath('/Data/Models/A', '/data/models/a', 'linux')).toBe(false);
+    expect(samePath('/a/b/../c', '/a/c', 'linux')).toBe(true);
+    expect(normPath('C:/A/b', 'win32')).toBe(path.win32.resolve('C:/A/b').toLowerCase());
+    expect(normPath('C:/A/b', 'linux')).toBe(path.posix.resolve('C:/A/b'));
+  });
+});
+
 describe('auth token', () => {
   it('creates, reads, and validates a 256-bit hex token in the data folder', () => {
     const dir = fresh();
@@ -129,6 +144,9 @@ describe('files in the data folder', () => {
   it('names the model folder, state, and user motions', () => {
     const ctx = { env: { ECHAN_HOME: '/tmp/e' } };
     expect(modelDir(ctx)).toBe(path.join(path.resolve('/tmp/e'), 'model'));
+    expect(modelsDir(ctx)).toBe(path.join(path.resolve('/tmp/e'), 'models'));
+    expect(avatarsDir(ctx)).toBe(path.join(path.resolve('/tmp/e'), 'models', 'avatars'));
+    expect(userVoicesDir(ctx)).toBe(path.join(path.resolve('/tmp/e'), 'models', 'voices'));
     expect(statePath(ctx)).toBe(path.join(path.resolve('/tmp/e'), 'state.json'));
     expect(userMotionsPath(ctx)).toBe(path.join(path.resolve('/tmp/e'), 'motions.user.json'));
   });

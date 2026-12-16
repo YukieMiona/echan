@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -439,6 +440,64 @@ describe('echan fetch and pack-model', () => {
       'The model is for personal use only; see LICENSE.',
     ]);
     expect(await main(['pack-model'], t.deps)).toBe(2);
+  });
+
+  it('packs the active library model, or one named with --model, without deps.modelDir', async () => {
+    const w = world();
+    const home = path.join(w.root, 'data');
+    for (const name of ['mine', 'other']) {
+      const dir = path.join(home, 'models', 'avatars', name);
+      mkdirSync(dir, { recursive: true });
+      for (const f of [...REQUIRED_FILES, 'web_ui.json']) writeFileSync(path.join(dir, f), f);
+    }
+    // Incompressible padding so the packed sizes show which folder was packed.
+    writeFileSync(path.join(home, 'models', 'avatars', 'other', 'rig.p2lrt'), randomBytes(4096));
+    const settingsFile = path.join(home, 'config.json');
+    writeFileSync(settingsFile, JSON.stringify({ model: 'mine' }));
+    const t = captureIo({ root: w.root, env: { ECHAN_HOME: home }, settingsFile });
+    expect(await main(['pack-model', '--version', '2.4', '--out', w.root], t.deps)).toBe(0);
+    const first = JSON.parse(readFileSync(w.assets, 'utf8')).model;
+    expect(first.version).toBe('2.4');
+    expect(first.bytes).toBeLessThan(4096);
+    expect(
+      await main(['pack-model', '--version', '2.5', '--model', 'other', '--out', w.root], t.deps)
+    ).toBe(0);
+    const second = JSON.parse(readFileSync(w.assets, 'utf8')).model;
+    expect(second.version).toBe('2.5');
+    expect(second.bytes).toBeGreaterThan(first.bytes + 2048);
+    t.err.length = 0;
+    expect(
+      await main(['pack-model', '--version', '2.6', '--model', 'missing', '--out', w.root], t.deps)
+    ).toBe(1);
+    expect(t.err.join('\n')).toMatch(/model "missing" is not installed/);
+
+    // ECHAN_MODEL picks the default folder unless --model is given.
+    const override = captureIo({
+      root: w.root,
+      env: { ECHAN_HOME: home, ECHAN_MODEL: path.join(home, 'models', 'avatars', 'other') },
+      settingsFile,
+    });
+    expect(await main(['pack-model', '--version', '2.7', '--out', w.root], override.deps)).toBe(0);
+    expect(JSON.parse(readFileSync(w.assets, 'utf8')).model.bytes).toBeGreaterThan(4096);
+    const badOverride = captureIo({
+      root: w.root,
+      env: { ECHAN_HOME: home, ECHAN_MODEL: path.join(home, 'nope') },
+      settingsFile,
+    });
+    expect(await main(['pack-model', '--version', '2.8', '--out', w.root], badOverride.deps)).toBe(
+      1
+    );
+    expect(badOverride.err.join('\n')).toMatch(/ECHAN_MODEL model folder is not installed/);
+    // --model still wins over ECHAN_MODEL.
+    const both = captureIo({
+      root: w.root,
+      env: { ECHAN_HOME: home, ECHAN_MODEL: path.join(home, 'models', 'avatars', 'other') },
+      settingsFile,
+    });
+    expect(
+      await main(['pack-model', '--version', '2.9', '--model', 'mine', '--out', w.root], both.deps)
+    ).toBe(0);
+    expect(JSON.parse(readFileSync(w.assets, 'utf8')).model.bytes).toBeLessThan(4096);
   });
 
   it('downloads when no file is given and cleans up after', async () => {

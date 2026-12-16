@@ -8,6 +8,22 @@ import path from 'node:path';
 const APP_NAME = 'echan';
 const AUTH_TOKEN_RE = /^[0-9a-f]{64}$/;
 
+/**
+ * Resolved path with Windows case folded, for comparing paths from different sources. Uses the
+ * platform's path rules (not the host's) so Windows comparisons also work in tests on POSIX.
+ * @param {string} p @param {NodeJS.Platform} [platform]
+ */
+export function normPath(p, platform = process.platform) {
+  const resolved = (platform === 'win32' ? path.win32 : path.posix).resolve(p);
+  return platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * True when [a] and [b] point at the same path (case-insensitively on Windows).
+ * @param {string} a @param {string} b @param {NodeJS.Platform} [platform]
+ */
+export const samePath = (a, b, platform) => normPath(a, platform) === normPath(b, platform);
+
 /** Best-effort OS username when USERNAME is not in the environment. */
 function osUsername() {
   /* c8 ignore next 5 -- fallback when USERNAME is absent */
@@ -140,8 +156,14 @@ export function validAuthToken(header, token) {
   return given.length === expected.length && timingSafeEqual(given, expected);
 }
 
-/** @param {Parameters<typeof dataDir>[0]} [ctx] */
+/** The built-in E-chan model folder (installed by `echan fetch`). @param {Parameters<typeof dataDir>[0]} [ctx] */
 export const modelDir = (ctx) => path.join(dataDir(ctx), 'model');
+/** Imported avatars and voices live under this folder (`avatars/<name>/`, `voices/<name>.voice.gguf`). @param {Parameters<typeof dataDir>[0]} [ctx] */
+export const modelsDir = (ctx) => path.join(dataDir(ctx), 'models');
+/** Imported avatar model folders (`<name>/`). @param {Parameters<typeof dataDir>[0]} [ctx] */
+export const avatarsDir = (ctx) => path.join(modelsDir(ctx), 'avatars');
+/** Imported voice files (`<name>.voice.gguf`). @param {Parameters<typeof dataDir>[0]} [ctx] */
+export const userVoicesDir = (ctx) => path.join(modelsDir(ctx), 'voices');
 /** @param {Parameters<typeof dataDir>[0]} [ctx] */
 export const statePath = (ctx) => path.join(dataDir(ctx), 'state.json');
 /** @param {Parameters<typeof dataDir>[0]} [ctx] */

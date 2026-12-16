@@ -117,6 +117,7 @@ const listVoiceFiles = (dir) => {
 /**
  * @param {{ config: ActiveConfig, catalog: unknown, voiceDir: string,
  *   exists: (file: string) => boolean, voiceFiles?: () => string[],
+ *   userVoicesDir?: string, userVoiceFiles?: () => string[],
  *   codecOf?: (file: string) => string | null }} options
  * @returns {{ models: Choice[], voices: Choice[] }}
  */
@@ -126,6 +127,8 @@ export function voiceChoices({
   voiceDir,
   exists,
   voiceFiles = () => listVoiceFiles(path.join(voiceDir, 'voices')),
+  userVoicesDir,
+  userVoiceFiles = () => (userVoicesDir ? listVoiceFiles(userVoicesDir) : []),
   codecOf = voiceCodec,
 }) {
   const fetched = fetchedModels(catalog);
@@ -148,25 +151,48 @@ export function voiceChoices({
     models.push({ name, summary: preset.summary, active });
   }
   const engine = /** @type {'drama' | 'irodori'} */ (config.engine);
+  const active = config.voiceFile ? normPath(path.resolve(voiceDir, config.voiceFile)) : '';
   const voices = Object.entries(VOICE_PRESETS)
     .filter(([, preset]) => exists(path.join(voiceDir, preset[engine])))
-    .map(([name, preset]) => ({ name, summary: preset.summary, active: name === config.voice }));
-  // Own voices (voice.js import or make): every other file in voices/ made for this codec.
+    .map(([name, preset]) => ({
+      name,
+      summary: preset.summary,
+      active:
+        name === config.voice &&
+        (!active || active === normPath(path.resolve(voiceDir, preset[engine]))),
+    }));
+  // Own voices (voice.js import or make): every other file in voices/ or models/voices/ made for
+  // this codec, deduplicated case-insensitively against presets and earlier entries.
   const presetFiles = new Set(
-    Object.values(VOICE_PRESETS).flatMap((p) => [p.drama, p.irodori].map((f) => path.basename(f)))
+    Object.values(VOICE_PRESETS).flatMap((p) =>
+      [p.drama, p.irodori].map((f) => path.basename(f).toLowerCase())
+    )
   );
-  const active = config.voiceFile ? normPath(path.resolve(voiceDir, config.voiceFile)) : '';
-  for (const file of voiceFiles().sort()) {
-    if (!file.endsWith('.voice.gguf') || presetFiles.has(file)) continue;
-    const full = path.resolve(voiceDir, 'voices', file);
-    if (codecOf(full) !== engine) continue;
+  const seen = new Set(Object.keys(VOICE_PRESETS).map((name) => name.toLowerCase()));
+  /**
+   * @param {string} file @param {string} full @param {string} where
+   */
+  const addOwn = (file, full, where) => {
+    if (!file.endsWith('.voice.gguf') || presetFiles.has(file.toLowerCase())) return;
     const name = file.slice(0, -'.voice.gguf'.length);
-    if (!OWN_VOICE_NAME.test(name)) continue; // `echan voice voice` could not pick it
+    const lower = name.toLowerCase();
+    if (!OWN_VOICE_NAME.test(name) || seen.has(lower)) return; // `echan voice voice` could not pick it
+    if (codecOf(full) !== engine) return;
+    seen.add(lower);
     voices.push({
       name,
-      summary: `your voice (voices/${file})`,
+      summary: `your voice (${where}/${file})`,
       active: normPath(full) === active,
     });
+  };
+  for (const file of voiceFiles().sort()) {
+    addOwn(file, path.resolve(voiceDir, 'voices', file), 'voices');
+  }
+  // Imported voices live in `<dataDir>/models/voices/<name>.voice.gguf`.
+  if (userVoicesDir) {
+    for (const file of userVoiceFiles().sort()) {
+      addOwn(file, path.resolve(userVoicesDir, file), 'models/voices');
+    }
   }
   return { models, voices };
 }

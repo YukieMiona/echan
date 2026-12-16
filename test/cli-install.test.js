@@ -269,6 +269,96 @@ describe('echan setup', () => {
     expect(await main(['setup'], t.deps)).toBe(1);
   });
 
+  it('checks the active library model folder for the avatar model', async () => {
+    const root = fresh();
+    const configFile = path.join(root, 'data', 'config.json');
+    const modelPath = path.join(root, 'data', 'models', 'avatars', 'mine');
+    mkdirSync(modelPath, { recursive: true });
+    writeFileSync(path.join(modelPath, 'rig.p2lrt'), '');
+    writeFileSync(configFile, JSON.stringify({ model: 'mine' }));
+    const electron = fakeElectron(root);
+    const t = io({
+      root,
+      settingsFile: configFile,
+      env: { ECHAN_HOME: path.join(root, 'data') },
+      setupOptions: { has: () => true, resolve: () => electron, nodeVersion: '24.1.0' },
+    });
+    expect(await main(['setup'], t.deps)).toBe(0);
+    expect(t.out).toContain(`✓ avatar model: ${modelPath}`);
+  });
+
+  it('flags an invalid model name in config.json even when the built-in model exists', async () => {
+    const root = fresh();
+    const data = path.join(root, 'data');
+    const configFile = path.join(data, 'config.json');
+    mkdirSync(path.join(data, 'model'), { recursive: true });
+    mkdirSync(path.join(data, 'models'), { recursive: true });
+    writeFileSync(path.join(data, 'model', 'rig.p2lrt'), '');
+    writeFileSync(configFile, JSON.stringify({ model: '../x' }));
+    const electron = fakeElectron(root);
+    const t = io({
+      root,
+      settingsFile: configFile,
+      env: { ECHAN_HOME: data },
+      setupOptions: { has: () => true, resolve: () => electron, nodeVersion: '24.1.0' },
+    });
+    expect(await main(['setup'], t.deps)).toBe(0);
+    const line = t.out.find((l) => l.startsWith('✗ avatar model:'));
+    expect(line).toContain('invalid model name in config.json: "../x"');
+    expect(line).toContain('  Fix: echan model (lists installed models), then echan model <name>');
+  });
+
+  it('checks the ECHAN_MODEL folder when set', async () => {
+    const root = fresh();
+    const data = path.join(root, 'data');
+    const dir = path.join(root, 'override-model');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'rig.p2lrt'), '');
+    const electron = fakeElectron(root);
+    const base = {
+      root,
+      env: { ECHAN_HOME: data, ECHAN_MODEL: dir },
+      settingsFile: path.join(data, 'config.json'),
+      setupOptions: { has: () => true, resolve: () => electron, nodeVersion: '24.1.0' },
+    };
+    const ok = io(base);
+    expect(await main(['setup'], ok.deps)).toBe(0);
+    expect(ok.out).toContain(`✓ avatar model: ${path.resolve(dir)}`);
+
+    const missing = io({
+      ...base,
+      env: { ECHAN_HOME: data, ECHAN_MODEL: path.join(root, 'nope') },
+    });
+    expect(await main(['setup'], missing.deps)).toBe(0);
+    expect(missing.out.find((l) => l.startsWith('✗ avatar model:'))).toContain(
+      `  Fix: unset ECHAN_MODEL, or import into that folder (echan import <model> --out ${path.resolve(path.join(root, 'nope'))})`
+    );
+  });
+
+  it('prints a Fix for the missing built-in or library model', async () => {
+    const root = fresh();
+    const data = path.join(root, 'data');
+    const electron = fakeElectron(root);
+    const base = {
+      root,
+      env: { ECHAN_HOME: data },
+      setupOptions: { has: () => true, resolve: () => electron, nodeVersion: '24.1.0' },
+    };
+    const configFile = path.join(data, 'config.json');
+    const builtin = io({ ...base, settingsFile: configFile });
+    expect(await main(['setup'], builtin.deps)).toBe(0);
+    expect(builtin.out.find((l) => l.startsWith('✗ avatar model:'))).toContain(
+      '  Fix: echan fetch (downloads the built-in E-chan model)'
+    );
+    mkdirSync(data, { recursive: true });
+    writeFileSync(configFile, JSON.stringify({ model: 'mine' }));
+    const library = io({ ...base, settingsFile: configFile });
+    expect(await main(['setup'], library.deps)).toBe(0);
+    expect(library.out.find((l) => l.startsWith('✗ avatar model:'))).toContain(
+      '  Fix: echan model echan, or re-import "mine" (echan import <model> --name mine)'
+    );
+  });
+
   it.skipIf(process.platform === 'win32')(
     'drops group and other write bits from the files hooks run (umask 0002)',
     async () => {

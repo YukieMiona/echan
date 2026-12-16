@@ -36,20 +36,102 @@ outfit_kareshirt outfit_pop exp_paws` (the app drives props by parameter instead
   sync (LPC formants → `ParamA…O`, `VOWEL_OPEN` jaw levels). The app ports these as plain modules
   with unit tests (`src/shared/procedural.js`, `lipsync.js`, `motions.js`).
 
-## 2. Model folder
+## 2. Model folders
 
-The model folder (macOS `~/Library/Application Support/echan/model/`, Windows
-`%APPDATA%\echan\model\`) holds:
+A model folder holds:
 
 ```text
 p2l.js  p2l_runtime.wasm  rig.p2lrt  web_ui.json  rig.json  [motions.json]
 ```
 
-`echan import <viewer.html> [--model3 <model3.json>]` writes it from a live2d-from-image
-single-file viewer and checks the wasm and `P2LRT` magic bytes; `echan fetch` installs the E-chan
-release instead. The app uses the folder's own `motions.json` when there is one, else the clone's
-when the rig can play it, else a minimal set (idle, one cue per expression). The rig is the user's
-artwork and is never committed.
+Imported models live in `<data>/models/avatars/<name>/` (`src/shared/models.js`); the built-in
+E-chan model installed by `echan fetch` lives in `<data>/model/`. `<data>/config.json` `model`
+names the model the app starts with (default `echan`, the built-in folder), and `ECHAN_MODEL=<dir>`
+overrides it for one launch. Imported voice files live beside them in
+`<data>/models/voices/<name>.voice.gguf` ([voice.md](voice.md)); `<data>/models/` holds only the
+`avatars/` and `voices/` folders.
+
+`echan import` writes a library folder from either a live2d-from-image single-file viewer
+(`echan import <viewer.html> [--model3 <model3.json>]`) or a standard Live2D Cubism package
+(`echan import <folder | model3.json>`). For a viewer only its `WEB_UI` JSON and `P2LRT` rig bytes
+are read (up to 256 MB of HTML); the viewer's own JavaScript and WASM are never executed or copied
+— the bundled runtime is written and validates the rig. Files are staged in a private sibling
+folder and moved into place file by file: an existing folder keeps unrelated files, generated
+files are overwritten with a backup restored if the import fails, and a new folder appears
+atomically, so a failed import leaves no partial model folder. Folder files are owner-only
+(0700/0600). The folder name is the source's name (`Echan.html` → `Echan`,
+the single `.model3.json` stem for a folder, else the folder name) cleaned of path-forbidden
+characters and Windows reserved device names, or `--name <name>`; `echan` is reserved for the
+built-in model. After importing, `echan import` selects the new model in `config.json` and asks a
+running app to reload it; `--out <dir>` writes straight to a folder without changing the selection.
+
+`echan model` lists the installed runnable models (a folder needs `p2l.js`, `p2l_runtime.wasm`,
+`rig.json`, and `rig.p2lrt`) with the active one marked; `echan model <name>` saves the choice in
+`config.json` and reloads a running app. The tray's **Model** radio submenu switches the same way.
+The tray's **Import** submenu picks a Cubism folder, viewer HTML, or voice sample with
+`dialog.showOpenDialog` and runs the same CLI import (`echan import <path>` or `echan voice import
+<audio> --use`), keeping the Import/Model/Voice menus disabled until it exits and showing a failure
+in an error dialog. **Open models folder** opens `<data>/models/` (creating it on first use) so
+`avatars/` and `voices/` can be managed by hand; `echan model <name>` picks up a hand-added folder
+at once. The app uses
+the folder's own `motions.json` when there is one, else the clone's when the rig can play it, else
+a minimal set (idle, one cue per expression). The rig is the user's artwork and is never
+committed.
+
+### 2.1 Cubism import (`src/tools/import-model.js`, `src/tools/cubism/`)
+
+A Cubism package is converted to P2LRT v2 at import time; nothing from Mochi2D is bundled or run.
+
+- `moc3.js` reads `.moc3` v1–v6 (little or big endian): canvas, parameters, warp/rotation
+  deformers, meshes, parts, draw groups, glues, blend shapes and constraints, colors.
+- `convert.js` maps the moc3 to the P2L chunks `CANV PARM DEFM PART MESH GLUE DRAW TEXR PHYS CLIP
+CEXT ROLE EXPR HITA POSE UDAT META` and companions: `motion3.json` → `CLIP`/`CEXT` (curve fades,
+  PartOpacity/Model curves, events), `exp3.json` → `EXPR`, `physics3.json` → `PHYS` (X/Angle/Y
+  sources), `pose3.json` → `POSE`, `userdata3.json` → `UDAT`, `HitAreas` → `HITA` (fallback:
+  face mesh → `HitAreaHead`; topwear, else neck, else bottomwear → `HitAreaBody`), `cdi3.json` names.
+- Referenced files must resolve inside the model folder (absolute paths, `..`, symlinks, and
+  non-files are refused) with size caps (8 MB JSON, 64 MB texture, 256 MB moc3; optional companion
+  JSON reads at most 256 files and 64 MB in total, textures at most 64 pages and 192 MB of distinct
+  page files). `.moc3` counts are non-negative and parsed field arrays are capped at 512 MB. The
+  moc3 pool ranges the converter reads are bounds-checked before looping or allocating (bands,
+  keyforms, geometry, masks, draw groups, blend-shape targets, constraints, and object references),
+  keyform counts, triangle indices, deformer kinds/band indexes and blend-shape base keys are
+  checked, and keyform geometry is capped like the runtime (2^24 grid cells per object, 2^23 gated
+  grid cells for the model, 2^22 points per object, 2^25 per model, 2^22 copied records, 2^20
+  color-table entries, 2^25 triangle indices). Duplicate `(parameter, keys)` gate axes are folded
+  together, each ancestor part's guard-axis work is charged once per band against a 2^20-step cap,
+  draw groups must form one tree of bounded depth and size, and deformer/part chains are iterative
+  and depth-capped (1024). Malformed
+  optional companions (including null or non-string entries) are skipped with a warning on
+  stderr; motion curves with invalid segments and physics outputs with invalid vertex indexes are
+  skipped with a warning too. A physics output needs an in-range `VertexIndex`.
+- Clip ids are the motion group name (`Idle`) or `Group#index` (`Idle#0`); an empty motion group
+  (`""`, common in VTube Studio exports) names each clip from its motion file stem
+  (`mtnBody_angry`, duplicate stems suffixed `#1`). Ids stay unique across named groups and file
+  stems in either order. `rig.json` `clipAliases` maps each named group to its first clip so
+  `echan clip Idle` works; unnamed groups have no alias and play by id. Expressions keep the
+  PSD2Live id convention (file stem, `layout.smile.exp3.json` → `smile`).
+- Inactivity: when a band binding value leaves its key range, Cubism hides that mesh or deformer
+  (and its descendants). The converter adds guard keys around the Cubism thresholds
+  `f32(first - 10^-decimals)` and `f32(last + 10^-decimals)` with opacity or glue intensity 0,
+  stepped in float32 ULP space so every guard key is strictly ordered and at least the runtime's
+  0.001 key snap away from its neighbour (the runtime checks the lower key first); a cutoff that
+  lands within 0.001 of the last key moves that authored key down a few ULPs so the cutoff key is
+  reachable, and a cutoff that rounds to the last key gets a guard just above it. When the
+  tolerance is finer than the 0.001 snap (decimals ≥ 4), a single-key axis is centred on the
+  reachable cutoff key with a guard below it, and a multi-key axis keeps its authored keys with a
+  guard placed one snap above the last key. Ancestor part bands are folded into mesh opacity, so
+  the runtime hides objects with the transition kept within 0.001.
+- `importModel` and `importViewer` write `p2l.js` and `p2l_runtime.wasm` from the bundled MIT
+  runtime (`src/tools/cubism/runtime/`, license in `LICENSE.txt`), `rig.p2lrt`, `rig.json` (from
+  `inventoryRig`), and `web_ui.json` (`importViewer` keeps the viewer's; `importModel` writes a
+  minimal one).
+- Known limits: moc3 v6 offscreen render groups/composites are not mapped (drawn as nested part
+  groups); a blend shape with several constraints uses P2L's product of limit weights rather than
+  Cubism's minimum (DeepSeek, Kaguya, Teto and Zundamon have such shapes; differences appear only
+  at intermediate parameter values); Cubism v5+ glue blend-shape targets are skipped with a warning
+  (P2LRT GLUE has no binding form); advanced PSD2Live-only chunks (`BONE`, `SKIN`, `COLL`, `SIMS`,
+  `PGUI`) are not generated.
 
 ## 3. The app
 
@@ -67,6 +149,14 @@ artwork and is never committed.
   via the **Follow cursor** menu item).
 - Single instance (`requestSingleInstanceLock`). Window position, scale, outfit, look mode, and the
   menu switches persist in `state.json` in the data folder.
+- Switching the model (`Model` menu, `echan model <name>`, `POST /v1/model`) points the `echan:`
+  protocol at the new folder atomically with the active folder, rejects in-flight renderer
+  requests, and reloads the window, waiting for that load's `avatar:ready` (20 s timeout; a
+  main-frame `did-fail-load`, renderer crash, or window close settles the load at once, and a new
+  load supersedes earlier waiters). `config.json` is written only after the new model loads; on
+  failure the previous folder and window are restored without touching `config.json` (rollback
+  failures are logged). The tray **Import** submenu runs `echan import` / `echan voice import
+--use` as a child process after a native file dialog (paths are passed after `--`).
 - Assets load over a custom `echan:` protocol; the control server is §4.1.
 
 ### 3.2 Renderer (`src/renderer/`)
@@ -76,7 +166,8 @@ artwork and is never committed.
   styles, fonts, and connections.
 - The controller wraps `player.update` (the viewer's pattern) and runs the layer mixer (§5) once
   per frame before the runtime update.
-- Pointer: drag moves the window, the wheel scales, a click on `HitAreaHead` plays `pat`, a click
+- Pointer: drag moves the window, the wheel scales, a click on a head hit area (`HitAreaHead`, or
+  any hit-area name containing `head`, as Cubism `HitAreas` may be named) plays `pat`, a click
   elsewhere `shy`, a double click `surprised`, right click opens the menu.
 
 ### 3.3 Audio and lip sync
@@ -117,7 +208,14 @@ artwork and is never committed.
 - `curl --unix-socket` works for debugging; the `echan` CLI is the supported client.
 
 Routes: `GET /v1/health`, `/v1/rig`, `/v1/state`, `/v1/cues`, `/v1/snapshot?scale=`;
-`POST /v1/command`, `/v1/chunk`, `/v1/audio`, `/v1/quit`.
+`POST /v1/command`, `/v1/chunk`, `/v1/model`, `/v1/audio`, `/v1/quit`.
+
+`POST /v1/model` takes `{"name":"<model>"}` (an empty `{}` uses the model named in `config.json`),
+loads the new model in the window first, and only then saves it in `config.json`, answering
+`{"ok":true,"model":"<name>","dir":"<folder>"}`; a failed load restores the previous model and
+leaves `config.json` unchanged, and an unknown or invalid name is a 400 with a `fix`.
+`/v1/health` reports `model` (the active folder) and `modelName` (its library name, or `null` for
+an `ECHAN_MODEL` folder outside the library).
 
 ### 4.2 Envelope
 

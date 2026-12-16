@@ -1,7 +1,15 @@
 #!/usr/bin/env node
 // echan: the one client for the E-chan desktop app. Hooks, kyoten-voice, and agents all use it.
 import { spawn as nodeSpawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -12,11 +20,24 @@ import {
   dataDir,
   installPath,
   modelDir,
+  modelsDir,
   readAuthToken,
+  samePath,
   settingsPath,
   socketPath,
 } from '../src/shared/paths.js';
 import { setFlag, updateConfig } from '../src/shared/config.js';
+import {
+  BUILTIN_MODEL,
+  configuredModelName,
+  deriveModelName,
+  isModelDir,
+  modelChoices,
+  modelDirFor,
+  resolveModel,
+  selectModel,
+  validModelName,
+} from '../src/shared/models.js';
 import { startApp } from '../src/daemon/app.js';
 import { install, uninstall } from '../install/index.js';
 import { HARNESSES } from '../install/targets.js';
@@ -24,6 +45,7 @@ import { recordClone, setup } from './setup.js';
 import { download, installModel, packModel, pinnedModel } from './assets.js';
 import { loadConfig } from '../src/voice/config.js';
 import { importViewer } from '../src/tools/import-viewer.js';
+import { importModel, locateModel3 } from '../src/tools/import-model.js';
 
 export const USAGE = `Usage: echan <command> [options]
 
@@ -58,6 +80,7 @@ copied out of it, such as the kyoten plugin)
   bubble on|off                   Show or hide the speech bubble (also controls bubble fallback)
   progress on|off                 Speak or show mid-task progress notes on PostToolUse
   avatar on|off                   Show E-chan on the desktop (starts the app), or quit her
+  model [name]                    List installed models, or switch the avatar model (reloads the app)
   daemon status|stop              The background process that speaks: show it, or stop it
   off                             Turn everything off: avatar, voice, engine, and daemon
 
@@ -73,10 +96,12 @@ Setup
   fetch [--file <archive>] [--force]
                                   Install the E-chan model release (personal-use terms in LICENSE),
                                   checked against the SHA-256 pinned in assets.json
-  pack-model --version <v> [--out <dir>]
-                                  Maintainer: pack the imported model as a release asset and pin it
-  import <viewer.html> [--model3 <model3.json>] [--out <dir>] [--force]
-      Extract a live2d-from-image single-file viewer into the app's model folder
+  pack-model --version <v> [--model <name>] [--out <dir>]
+                                  Maintainer: pack the active model (or --model <name>) as a release
+                                  asset and pin it
+  import <viewer.html | folder | model3.json> [--model3 <model3.json>] [--name <name>] [--out <dir>] [--force]
+      Convert into <data>/models/avatars/<name> (derived from the source unless --name), select it, and
+      reload a running app; --out <dir> writes directly to a folder without changing the selection
 
 Exit codes: 0 done, 1 refused or failed (with a Fix line), 2 usage error, 3 app not running.`;
 
@@ -88,7 +113,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
  *   settingsFile?: string, installFile?: string, daemonSocket?: string, root?: string,
  *   startApp?: () => void, home?: string, cwd?: string, env?: NodeJS.ProcessEnv,
  *   ask?: (question: string) => Promise<string>, fetch?: typeof fetch, modelDir?: string, setupOptions?: Partial<import('./setup.js').SetupOptions>,
- *   importViewer?: typeof importViewer, request?: typeof request, socketPath?: string,
+ *   importViewer?: typeof importViewer, importModel?: typeof importModel, request?: typeof request, socketPath?: string,
  *   readStdin?: () => Promise<string>, writeFile?: (file: string, data: Buffer) => void,
  *   spawn?: typeof nodeSpawn, lockOptions?: { lockTimeoutMs?: number, staleMs?: number }
  * }} Deps
@@ -193,9 +218,10 @@ export async function toCommand(name, args, readStdin) {
 
 /**
  * One request to the app, or with `daemon` to the background daemon; a `json` body makes it a POST.
- * @param {Deps} deps @param {string} route @param {{ json?: unknown, daemon?: boolean }} [o]
+ * @param {Deps} deps @param {string} route
+ * @param {{ json?: unknown, daemon?: boolean, timeoutMs?: number }} [o]
  */
-function call(deps, route, { json, daemon = false } = {}) {
+function call(deps, route, { json, daemon = false, timeoutMs } = {}) {
   const custom = daemon ? deps.daemonSocket : deps.socketPath;
   const ctx = deps.env ? { env: deps.env } : {};
   const token = custom ? null : readAuthToken(dataDir(ctx));
@@ -211,6 +237,7 @@ function call(deps, route, { json, daemon = false } = {}) {
     path: route,
     ...(token && { token }),
     ...(json !== undefined && { method: /** @type {const} */ ('POST'), json }),
+    ...(timeoutMs !== undefined && { timeoutMs }),
   });
 }
 
@@ -301,7 +328,10 @@ function voiceCli(args, deps) {
   const spawn = deps.spawn ?? nodeSpawn;
   const script = path.join(deps.root ?? ROOT, 'src', 'voice', 'voice.js');
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [script, ...args], { stdio: 'inherit' });
+    const child = spawn(process.execPath, [script, ...args], {
+      stdio: 'inherit',
+      windowsHide: true,
+    });
     child.once('error', () => resolve(1));
     child.once('close', (code) => resolve(code ?? 1));
   });
@@ -469,11 +499,25 @@ async function runSetup(args, deps) {
   const { values } = parseArgs({ args, options: { 'voice-config': { type: 'string' } } });
   const root = deps.root ?? ROOT;
   const configFile = settingsFileOf(deps);
+  const ctx = cliCtx(deps);
+  const env = deps.env ?? process.env;
+  const override = env.ECHAN_MODEL ? path.resolve(env.ECHAN_MODEL) : null;
+  const modelName = configuredModelName(configFile);
+  const modelNameOk = validModelName(modelName);
+  /** @type {{ modelDir: string, modelName?: string, modelOverride?: boolean, modelError?: string }} */
+  const modelOptions = override
+    ? { modelDir: override, modelOverride: true }
+    : modelNameOk
+      ? { modelDir: modelDirFor(modelName, ctx), modelName }
+      : {
+          modelDir: modelDir(ctx),
+          modelError: `invalid model name in config.json: ${JSON.stringify(modelName)}`,
+        };
   const { checks, notes } = await setup({
     root,
     installFile: deps.installFile ?? installPath(),
     configFile,
-    modelDir: modelDir(),
+    ...modelOptions,
     // After importing a voice config, so its "tts.speech" path counts.
     speech: () => loadConfig(configFile, { voiceDir: path.join(root, 'src', 'voice') }).speech,
     ...(values['voice-config'] && { voiceConfig: path.resolve(values['voice-config']) }),
@@ -523,12 +567,37 @@ async function runFetch(args, deps) {
 async function runPackModel(args, deps) {
   const { values } = parseArgs({
     args,
-    options: { version: { type: 'string' }, out: { type: 'string' } },
+    options: { version: { type: 'string' }, model: { type: 'string' }, out: { type: 'string' } },
   });
   if (!values.version) throw new UsageError('pack-model needs --version, e.g. --version 2.2');
   const root = deps.root ?? ROOT;
+  let source = deps.modelDir;
+  if (!source) {
+    const env = deps.env ?? process.env;
+    const name = values.model ?? configuredModelName(settingsFileOf(deps));
+    if (values.model === undefined && env.ECHAN_MODEL) {
+      source = path.resolve(env.ECHAN_MODEL);
+      if (!isModelDir(source)) {
+        throw new Error(
+          `ECHAN_MODEL model folder is not installed at ${source}\nFix: unset ECHAN_MODEL or pass --model <name>`
+        );
+      }
+    } else {
+      if (!validModelName(name)) {
+        throw new UsageError(
+          `invalid model name "${name}": use a folder name without slashes or leading dots`
+        );
+      }
+      source = modelDirFor(name, cliCtx(deps));
+      if (!isModelDir(source)) {
+        throw new Error(
+          `model "${name}" is not installed at ${source}\nFix: echan model lists installed models; echan import <model> adds one`
+        );
+      }
+    }
+  }
   const { file, model } = await packModel({
-    modelDir: deps.modelDir ?? modelDir(),
+    modelDir: source,
     licenseFile: path.join(root, 'LICENSE'),
     outDir: path.resolve(values.out ?? '.'),
     version: values.version,
@@ -642,6 +711,86 @@ async function runOff(args, deps) {
   return exitCode;
 }
 
+/** Path context for tests that inject an environment. @param {Deps} deps */
+const cliCtx = (deps) => (deps.env ? { env: deps.env } : {});
+
+/**
+ * Asks a running app to load [name]; undefined when no app is running. The app waits up to 20 s
+ * for the new model and another 20 s for a rollback, so the request outlives that window.
+ * @param {Deps} deps @param {string} name
+ */
+async function askReload(deps, name) {
+  return unlessDown(call(deps, '/v1/model', { json: { name }, timeoutMs: 45_000 }));
+}
+
+/**
+ * Makes [name] the active model. A running app validates, loads, and saves it in config.json
+ * (restoring the previous model on failure); with no app running, the CLI saves it itself.
+ * @param {Deps} deps @param {string} name
+ */
+async function activateModel(deps, name) {
+  const res = await askReload(deps, name);
+  if (res !== undefined) return res.status === 200 ? 0 : failed(deps, res);
+  selectModel(name, {
+    ctx: cliCtx(deps),
+    configFile: settingsFileOf(deps),
+    lockOptions: deps.lockOptions,
+  });
+  return 0;
+}
+
+/** @param {string[]} args @param {Deps} deps */
+async function runModel(args, deps) {
+  if (args.length > 1) throw new UsageError('model takes zero or one name');
+  const ctx = cliCtx(deps);
+  const configFile = settingsFileOf(deps);
+  const env = deps.env ?? process.env;
+  if (args.length === 1) {
+    const { dir } = resolveModel(args[0], { ctx });
+    const res = await askReload(deps, args[0]);
+    if (res === undefined) {
+      selectModel(args[0], { ctx, configFile, lockOptions: deps.lockOptions });
+    } else if (res.status !== 200) {
+      return failed(deps, res);
+    }
+    deps.out(`model: ${args[0]} (${dir})`);
+    return 0;
+  }
+  const override = env.ECHAN_MODEL ? path.resolve(env.ECHAN_MODEL) : null;
+  const choices = modelChoices({ ctx });
+  if (override) {
+    const match = choices.find((c) => samePath(c.dir, override));
+    if (match) match.active = true;
+    deps.out(`active: ${override} (ECHAN_MODEL override)`);
+  } else {
+    const name = configuredModelName(configFile);
+    if (!validModelName(name)) {
+      throw new Error(
+        `invalid model name in config.json: ${JSON.stringify(name)}\nFix: echan model <name>`
+      );
+    }
+    const match = choices.find((c) => c.name === name);
+    if (match) match.active = true;
+    deps.out(`active: ${name} (${match ? match.dir : 'not installed'})`);
+  }
+  if (choices.length === 0) {
+    deps.out('no models installed (echan fetch, or echan import <model>)');
+  }
+  for (const c of choices) deps.out(`${c.active ? '* ' : '  '}${c.name}  ${c.summary}`);
+  deps.out(`models folder: ${modelsDir(ctx)}`);
+  return 0;
+}
+
+/** Name for an import target: a folder's single model3.json stem when there is one. @param {string} target */
+function defaultImportName(target) {
+  try {
+    if (statSync(target).isDirectory()) return deriveModelName(locateModel3(target).model3Name);
+  } catch {
+    // not a folder or no single model3.json inside: fall back to the path name
+  }
+  return deriveModelName(target);
+}
+
 /** @param {string[]} args @param {Deps} deps */
 async function runImport(args, deps) {
   const { values, positionals } = parseArgs({
@@ -649,23 +798,77 @@ async function runImport(args, deps) {
     allowPositionals: true,
     options: {
       model3: { type: 'string' },
+      name: { type: 'string' },
       out: { type: 'string' },
       force: { type: 'boolean', default: false },
     },
   });
-  if (positionals.length !== 1) throw new UsageError('import takes one viewer HTML path');
-  const result = await (deps.importViewer ?? importViewer)({
-    htmlPath: positionals[0],
-    outDir: values.out ?? modelDir(),
-    model3Path: values.model3,
-    force: values.force,
-  });
+  if (positionals.length !== 1) {
+    throw new UsageError('import takes one viewer HTML, model folder, or model3.json path');
+  }
+  if (values.name !== undefined && values.out !== undefined) {
+    throw new UsageError(
+      '--name names the model in the models folder; do not combine it with --out'
+    );
+  }
+  const target = positionals[0];
+  const ctx = cliCtx(deps);
+  /** @type {string | undefined} */
+  let libraryName;
+  /** @type {string} */
+  let outDir;
+  if (values.out !== undefined) {
+    outDir = values.out;
+  } else {
+    const name = values.name ?? defaultImportName(target);
+    if (!validModelName(name)) {
+      throw new UsageError(
+        `invalid model name "${name}": use a folder name without slashes or leading dots`
+      );
+    }
+    if (name === BUILTIN_MODEL) {
+      throw new UsageError('the model name "echan" is reserved for the built-in E-chan model');
+    }
+    libraryName = name;
+    outDir = modelDirFor(name, ctx);
+  }
+  const cubism = !/\.html?$/i.test(target);
+  if (cubism && values.model3) {
+    throw new UsageError(
+      '--model3 applies to viewer HTML imports only; pass the .model3.json path'
+    );
+  }
+  const result = cubism
+    ? await (deps.importModel ?? importModel)({ modelPath: target, outDir, force: values.force })
+    : await (deps.importViewer ?? importViewer)({
+        htmlPath: target,
+        outDir,
+        model3Path: values.model3,
+        force: values.force,
+      });
   const { inventory } = result;
+  for (const warning of /** @type {any} */ (result).report?.warnings ?? []) {
+    deps.err(`Warning: ${warning}`);
+  }
+  const aliases = Object.keys(inventory.clipAliases).join(', ');
+  let clipSummary = aliases;
+  if (!clipSummary && !cubism) clipSummary = 'no clip names; pass --model3';
+  else if (!clipSummary && inventory.clips.length === 0) clipSummary = 'no motions';
+  else if (!clipSummary) {
+    const shown = inventory.clips.slice(0, 3).join(', ');
+    const rest = inventory.clips.length - 3;
+    clipSummary = `ids: ${shown}${rest > 0 ? `, +${rest} more` : ''}`;
+  }
   deps.out(
     `Imported into ${result.outDir}: ${inventory.parameters.length} parameters, ` +
-      `${inventory.expressions.length} expressions, ${inventory.clips.length} clips ` +
-      `(${Object.keys(inventory.clipAliases).join(', ') || 'no clip names; pass --model3'})`
+      `${inventory.expressions.length} expressions, ${inventory.clips.length} clips (${clipSummary})`
   );
+  if (libraryName) {
+    const code = await activateModel(deps, libraryName);
+    if (code !== 0) return code;
+    deps.out(`Active model: ${libraryName}`);
+    return 0;
+  }
   return 0;
 }
 
@@ -703,6 +906,7 @@ export async function main(argv, deps = { out: console.log, err: console.error }
   const commands = {
     ...QUERIES,
     import: runImport,
+    model: runModel,
     avatar: runAvatar,
     bubble: runBubble,
     progress: runProgress,
