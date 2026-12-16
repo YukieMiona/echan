@@ -16,7 +16,7 @@ import {
   settingsPath,
   socketPath,
 } from '../src/shared/paths.js';
-import { setFlag } from '../src/shared/config.js';
+import { setFlag, updateConfig } from '../src/shared/config.js';
 import { startApp } from '../src/daemon/app.js';
 import { install, uninstall } from '../install/index.js';
 import { HARNESSES } from '../install/targets.js';
@@ -59,6 +59,7 @@ copied out of it, such as the kyoten plugin)
   progress on|off                 Speak or show mid-task progress notes on PostToolUse
   avatar on|off                   Show E-chan on the desktop (starts the app), or quit her
   daemon status|stop              The background process that speaks: show it, or stop it
+  off                             Turn everything off: avatar, voice, engine, and daemon
 
 Setup
   setup [--voice-config <kyoten-voice config.json>]
@@ -89,7 +90,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
  *   ask?: (question: string) => Promise<string>, fetch?: typeof fetch, modelDir?: string, setupOptions?: Partial<import('./setup.js').SetupOptions>,
  *   importViewer?: typeof importViewer, request?: typeof request, socketPath?: string,
  *   readStdin?: () => Promise<string>, writeFile?: (file: string, data: Buffer) => void,
- *   spawn?: typeof nodeSpawn
+ *   spawn?: typeof nodeSpawn, lockOptions?: { lockTimeoutMs?: number, staleMs?: number }
  * }} Deps
  */
 
@@ -226,6 +227,9 @@ const unlessDown = (pending) =>
 /** Records this clone in install.json, for hooks copied out of it. @param {Deps} deps */
 const record = (deps) => recordClone(deps.installFile ?? installPath(), deps.root ?? ROOT);
 
+/** The config file: a test override, else the real one in the data folder. @param {Deps} deps */
+const settingsFileOf = (deps) => deps.settingsFile ?? settingsPath();
+
 /** @param {Deps} deps @param {{ status: number, json?: any }} res */
 function failed(deps, res) {
   const json = res.json ?? {};
@@ -303,6 +307,20 @@ function voiceCli(args, deps) {
   });
 }
 
+/** Asks the daemon to stop playback and reports it. @param {Deps} deps */
+async function stopPlayback(deps) {
+  const res = await unlessDown(call(deps, '/v1/stop', { json: {}, daemon: true }));
+  if (res && res.status !== 200) return failed(deps, res);
+  deps.out('voice off');
+  return 0;
+}
+
+/** Turns voice off: clears the switch and stops playback. @param {Deps} deps */
+async function stopVoice(deps) {
+  setFlag(settingsFileOf(deps), 'voice', false, deps.lockOptions);
+  return stopPlayback(deps);
+}
+
 /** @param {string[]} args @param {Deps} deps */
 async function runVoice(args, deps) {
   const [sub] = args;
@@ -312,12 +330,15 @@ async function runVoice(args, deps) {
     return voiceCli(args, deps);
   }
   if (sub !== 'on' && sub !== 'off') return voiceCli(args, deps);
-  const on = sub === 'on';
-  setFlag(deps.settingsFile ?? settingsPath(), 'voice', on);
-  if (on) record(deps);
-  else await unlessDown(call(deps, '/v1/stop', { json: {}, daemon: true }));
-  deps.out(`voice ${sub}`);
-  return voiceCli(on ? args : [sub], deps);
+  if (sub === 'off') {
+    const stopped = await stopVoice(deps);
+    const engine = await voiceCli(['off'], deps);
+    return stopped === 0 ? engine : stopped;
+  }
+  setFlag(settingsFileOf(deps), 'voice', true, deps.lockOptions);
+  record(deps);
+  deps.out('voice on');
+  return voiceCli(args, deps);
 }
 
 /**
@@ -447,7 +468,7 @@ async function runInstall(args, deps, mode) {
 async function runSetup(args, deps) {
   const { values } = parseArgs({ args, options: { 'voice-config': { type: 'string' } } });
   const root = deps.root ?? ROOT;
-  const configFile = deps.settingsFile ?? settingsPath();
+  const configFile = settingsFileOf(deps);
   const { checks, notes } = await setup({
     root,
     installFile: deps.installFile ?? installPath(),
@@ -523,7 +544,7 @@ async function runBubble(args, deps) {
   const [sub] = args;
   if (sub !== 'on' && sub !== 'off') throw new UsageError('bubble takes on or off');
   const on = sub === 'on';
-  setFlag(deps.settingsFile ?? settingsPath(), 'bubble', on);
+  setFlag(settingsFileOf(deps), 'bubble', on, deps.lockOptions);
   await unlessDown(call(deps, '/v1/command', { json: { op: 'ui', bubble: on } }));
   deps.out(`bubble ${sub}`);
   return 0;
@@ -533,21 +554,31 @@ async function runBubble(args, deps) {
 async function runProgress(args, deps) {
   const [sub] = args;
   if (sub !== 'on' && sub !== 'off') throw new UsageError('progress takes on or off');
-  setFlag(deps.settingsFile ?? settingsPath(), 'progress', sub === 'on');
+  setFlag(settingsFileOf(deps), 'progress', sub === 'on', deps.lockOptions);
   deps.out(`progress ${sub}`);
   return 0;
+}
+
+/** Asks a running app to quit and reports it. @param {Deps} deps */
+async function quitApp(deps) {
+  const res = await unlessDown(call(deps, '/v1/quit', { json: {} }));
+  if (res && res.status !== 200) return failed(deps, res);
+  deps.out('avatar off');
+  return 0;
+}
+
+/** Turns the avatar off: clears the switch and asks a running app to quit. @param {Deps} deps */
+async function stopAvatar(deps) {
+  setFlag(settingsFileOf(deps), 'avatar', false, deps.lockOptions);
+  return quitApp(deps);
 }
 
 /** @param {string[]} args @param {Deps} deps */
 async function runAvatar(args, deps) {
   const [sub] = args;
   if (sub !== 'on' && sub !== 'off') throw new UsageError('avatar takes on or off');
-  setFlag(deps.settingsFile ?? settingsPath(), 'avatar', sub === 'on');
-  if (sub === 'off') {
-    await unlessDown(call(deps, '/v1/quit', { json: {} }));
-    deps.out('avatar off');
-    return 0;
-  }
+  if (sub === 'off') return stopAvatar(deps);
+  setFlag(settingsFileOf(deps), 'avatar', true, deps.lockOptions);
   record(deps);
   const running = await call(deps, '/v1/health').then(
     (res) => res.status === 200,
@@ -575,6 +606,40 @@ async function runDaemon(args, deps) {
   if (res.status !== 200) return failed(deps, res);
   deps.out(sub === 'status' ? JSON.stringify(res.json, null, 2) : 'daemon stopped');
   return 0;
+}
+
+/** @param {string[]} args @param {Deps} deps */
+async function runOff(args, deps) {
+  if (args.length > 0) throw new UsageError('off takes no arguments');
+  /** @type {unknown[]} */
+  const failures = [];
+  let exitCode = 0;
+  /** @param {() => Promise<number> | number} step */
+  const attempt = async (step) => {
+    try {
+      const code = await step();
+      if (code !== 0) exitCode = code;
+    } catch (error) {
+      failures.push(error);
+    }
+  };
+  // Best effort: clear both switches in one locked update, then keep stopping the rest even when
+  // a step fails (a held config lock must not skip the app quit and playback stop requests).
+  // The first failure is reported at the end.
+  await attempt(() => {
+    updateConfig(
+      settingsFileOf(deps),
+      (cur) => ({ ...cur, avatar: false, voice: false }),
+      deps.lockOptions
+    );
+    return 0;
+  });
+  await attempt(() => quitApp(deps));
+  await attempt(() => stopPlayback(deps));
+  await attempt(() => voiceCli(['off'], deps));
+  await attempt(() => runDaemon(['stop'], deps));
+  if (failures.length > 0) throw failures[0];
+  return exitCode;
 }
 
 /** @param {string[]} args @param {Deps} deps */
@@ -648,6 +713,7 @@ export async function main(argv, deps = { out: console.log, err: console.error }
     'pack-model': runPackModel,
     voice: runVoice,
     daemon: runDaemon,
+    off: runOff,
     help: async (_args, d) => (d.out(USAGE), 0),
   };
   const run = CONTROL.includes(command)
