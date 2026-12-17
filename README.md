@@ -36,8 +36,9 @@ Voice internals: [docs/voice.md](docs/voice.md).
 - **Transparent, always-on-top Live2D avatar** — vowel lip sync, timed dialogue box, click-through
   on empty pixels, drag/resize/tray controls, and automatic reactions while your agent runs tools or
   finishes a turn.
-- **Local Japanese voice** — powered by [speech.cpp](docs/voice.md) with Drama-3-Japanese or
-  Irodori-TTS weights, persona voice tags, and spoken-Japanese rewrites.
+- **Local Japanese voice** — powered by [speech.cpp](https://github.com/nyosegawa/speech.cpp)
+  ([docs/voice.md](docs/voice.md)) with Drama-3-Japanese or Irodori-TTS weights, persona voice
+  tags, and spoken-Japanese rewrites.
 - **Two-tier agent control** — short cue names (`echan cue teasing`, `echan state outfit=pop`) that
   small models can drive reliably, plus direct control of any rig parameter, expression, clip, or
   timeline.
@@ -53,7 +54,8 @@ Voice internals: [docs/voice.md](docs/voice.md).
 - Node.js 24 or later and pnpm 12 (`corepack enable`)
 - macOS or Windows 11 (Linux should work, untested; with umask 0002, run `echan setup` again after
   each `git pull`, since hooks refuse clone files a group can write)
-- Voice: [speech.cpp](docs/voice.md) with Drama-3-Japanese or Irodori-TTS weights
+- Voice: [speech.cpp](https://github.com/nyosegawa/speech.cpp) with Drama-3-Japanese or Irodori-TTS
+  weights; install the engine with `echan voice install` ([docs/voice.md](docs/voice.md))
 - `ffplay` (ffmpeg) for voice without the avatar
 
 ## Quick start
@@ -62,6 +64,7 @@ Voice internals: [docs/voice.md](docs/voice.md).
 git clone https://github.com/shino369/echan.git && cd echan
 pnpm install
 node cli/echan.js fetch          # E-chan v2.3 model (verified against assets.json)
+node cli/echan.js voice install  # speech.cpp engine via its official installer (skip if installed)
 node cli/echan.js setup          # checks each requirement, with Fix lines if anything is missing
 node cli/echan.js avatar on      # show E-chan on the desktop (and/or: voice on)
 node cli/echan.js install        # hooks and skill for Claude Code, Codex, agy
@@ -70,6 +73,10 @@ node cli/echan.js install        # hooks and skill for Claude Code, Codex, agy
 `fetch` downloads the pinned E-chan model release asset (`model-v2.3`) and verifies its byte size
 and SHA-256 against [assets.json](assets.json). The model is for personal, non-commercial local use
 only; see [LICENSE](LICENSE).
+
+`voice install` downloads speech.cpp's official installer (`install.ps1` or `install.sh`) and runs
+it; `--version X.Y.Z` picks a release and `--no-modify-path` leaves `PATH` alone. Irodori weights
+download on first `voice on`; Drama-3 is a manual download (see [docs/voice.md](docs/voice.md)).
 
 ## Commands
 

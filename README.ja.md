@@ -26,7 +26,7 @@
 ## 主な特徴
 
 - **透過・最前面表示の Live2D アバター** — 母音リップシンク、時間指定のセリフ枠、透明部分のクリック透過、ドラッグ移動・リサイズ・トレイ操作、およびエージェントのツール実行中やターン完了時の自動リアクションを備えています。
-- **ローカル日本語音声** — [speech.cpp](docs/voice.md) 上で Drama-3-Japanese または Irodori-TTS のモデル重みを使用し、ペルソナ音声タグや話し言葉への言い換えに対応しています。
+- **ローカル日本語音声** — [speech.cpp](https://github.com/nyosegawa/speech.cpp)（[docs/voice.md](docs/voice.md)）上で Drama-3-Japanese または Irodori-TTS のモデル重みを使用し、ペルソナ音声タグや話し言葉への言い換えに対応しています。
 - **2 段階のエージェント制御** — 小規模なモデルでも安定して扱える短いキュー名（`echan cue teasing`、`echan state outfit=pop`）に加え、任意のリグパラメーター、表情、クリップ、タイムラインを直接制御できます。
 - **4 通りの独立した動作モード** — 音声＋アバター、音声のみ、アバターのみ、両方オフの 4 通りから選べます。
 - **ローカル専用の IPC** — ユーザーごとの Unix ソケット（パーミッション 0600）または Windows 名前付きパイプを使用し、ユーザーごとの `auth.token` で認証します。TCP ポートや外部ホスティングサービスは使いません。
@@ -36,7 +36,7 @@
 
 - Node.js 24 以上および pnpm 12（`corepack enable`）
 - macOS または Windows 11（Linux でも動作する想定ですが未検証です。umask が 0002 の環境では、フックがグループ書き込み可能なクローンファイルを拒否するため、`git pull` のたびに `echan setup` を再実行してください）
-- 音声：[speech.cpp](docs/voice.md) および Drama-3-Japanese または Irodori-TTS のモデル重み
+- 音声：[speech.cpp](https://github.com/nyosegawa/speech.cpp) および Drama-3-Japanese または Irodori-TTS のモデル重み（エンジンの導入は `echan voice install`、詳細は [docs/voice.md](docs/voice.md)）
 - アバターなしで音声のみ再生するための `ffplay`（ffmpeg）
 
 <a id="quick-start"></a>
@@ -47,12 +47,15 @@
 git clone https://github.com/shino369/echan.git && cd echan
 pnpm install
 node cli/echan.js fetch          # E-chan v2.3 model (verified against assets.json)
+node cli/echan.js voice install  # speech.cpp engine via its official installer (skip if installed)
 node cli/echan.js setup          # checks each requirement, with Fix lines if anything is missing
 node cli/echan.js avatar on      # show E-chan on the desktop (and/or: voice on)
 node cli/echan.js install        # hooks and skill for Claude Code, Codex, agy
 ```
 
 `fetch` はバージョン固定のエーちゃんモデルリリースアセット（`model-v2.3`）をダウンロードし、[assets.json](assets.json) と照合してバイトサイズと SHA-256 を検証します。このモデルは個人・非商用のローカル利用に限定されます。詳細は [LICENSE](LICENSE) を参照してください。
+
+`voice install` は speech.cpp の公式インストーラー（`install.ps1` または `install.sh`）をダウンロードして実行します。`--version X.Y.Z` は使用するリリースを指定し、`--no-modify-path` は `PATH` を変更しません。Irodori のモデル重みは初めて `voice on` を実行したときにダウンロードされます。Drama-3 は手動でのダウンロードが必要です（[docs/voice.md](docs/voice.md) を参照）。
 
 <a id="bring-your-own-model-and-voice"></a>
 
