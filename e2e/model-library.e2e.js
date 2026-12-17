@@ -323,6 +323,116 @@ test('keeps the previous model when a model fails to load', async () => {
   });
   expect(shot.status).toBe(200);
 });
+
+test('restores and redraws an active model when forced reimport fails', async () => {
+  const dir = addModel('reimport');
+  const previous = readFileSync(path.join(dir, 'rig.json'), 'utf8');
+  writeFileSync(
+    path.join(dir, 'motions.json'),
+    JSON.stringify({ schema: 1, cues: { idle: { description: 'rest', clip: 'Idle' } } })
+  );
+  expect((await cli(['model', 'reimport'])).code).toBe(0);
+  const pkg = writeMinimalPackage(path.join(sources, 'without-idle'));
+  const model3 = JSON.parse(readFileSync(pkg.model3Path, 'utf8'));
+  delete model3.FileReferences.Motions;
+  writeFileSync(pkg.model3Path, JSON.stringify(model3));
+
+  const result = await cli(['import', pkg.model3Path, '--name', 'reimport', '--force']);
+
+  expect(result.code).toBe(1);
+  expect(result.err).toContain('did not load');
+  expect(readFileSync(path.join(dir, 'rig.json'), 'utf8')).toBe(previous);
+  expect(config().model).toBe('reimport');
+  await loadedModel('reimport');
+  expect((await cli(['status'])).code).toBe(0);
+});
+
+test('leaves the current model loaded when recovery names another folder', async () => {
+  addModel('recovery-target');
+  expect((await cli(['model', 'alpha'])).code).toBe(0);
+  const before = ctx.page.url();
+  const redraw = (/** @type {string} */ reload) =>
+    request({
+      socketPath: ctx.sock,
+      token: ctx.token,
+      method: 'POST',
+      path: '/v1/model',
+      json: { reload },
+    });
+  const response = await redraw('recovery-target');
+  expect(response.status).toBe(200);
+  expect(response.json.model).toBe('alpha');
+  expect((await redraw('invalid/name')).status).toBe(400);
+  expect(ctx.page.url()).toBe(before);
+  expect(config().model).toBe('alpha');
+});
+
+test('plays the same raw clip after reloading a saved cue', async () => {
+  const pkg = writeMinimalPackage(path.join(sources, 'motion-collision'));
+  const model3 = JSON.parse(readFileSync(pkg.model3Path, 'utf8'));
+  const entries = model3.FileReferences.Motions.Idle;
+  model3.FileReferences.Motions = { '': entries, idle: entries };
+  writeFileSync(pkg.model3Path, JSON.stringify(model3));
+  const imported = await cli(['import', pkg.model3Path, '--name', 'motion-collision']);
+  expect(imported.code, imported.err).toBe(0);
+  const defined = await request({
+    socketPath: ctx.sock,
+    token: ctx.token,
+    method: 'POST',
+    path: '/v1/command',
+    json: {
+      op: 'define',
+      cue: 'raw_idle',
+      spec: { description: 'unnamed motion', clip: 'raw:idle' },
+      save: true,
+    },
+  });
+  expect(defined.status).toBe(200);
+  const file = path.join(home, 'motions.user.json');
+  await expect.poll(() => existsSync(file)).toBe(true);
+  expect((await cli(['model', 'motion-collision'])).code).toBe(0);
+  expect(
+    await ctx.page.evaluate(() => {
+      const avatar = /** @type {any} */ (window).__echan;
+      return avatar.mixer.set.cues.raw_idle.clip;
+    })
+  ).toBe('idle');
+});
+
+test('rejects a case-alias import before touching the existing model', async () => {
+  const dir = addModel('CaseCheck');
+  const aliased = path.join(path.dirname(dir), 'casecheck');
+  test.skip(!existsSync(aliased), 'requires a case-insensitive library filesystem');
+  const previous = readFileSync(path.join(dir, 'rig.json'), 'utf8');
+  const pkg = writeMinimalPackage(path.join(sources, 'case-alias'));
+
+  const result = await cli(['import', pkg.model3Path, '--name', 'casecheck', '--force']);
+
+  expect(result.code).toBe(1);
+  expect(result.err).toContain('CaseCheck');
+  expect(readFileSync(path.join(dir, 'rig.json'), 'utf8')).toBe(previous);
+});
+
+test('refreshes the applied tray menu when files arrive inside an existing folder', async () => {
+  await ctx.app.evaluate(({ Tray }) => {
+    const original = Tray.prototype.setContextMenu;
+    Tray.prototype.setContextMenu = function (menu) {
+      const model = menu?.items.find((item) => item.label === 'Model');
+      /** @type {any} */ (globalThis).__lateModelItems = model?.submenu?.items.map(
+        (item) => item.label
+      );
+      return original.call(this, menu);
+    };
+  });
+  mkdirSync(path.join(home, 'models', 'avatars', 'late-copy'));
+  const menu = () => ctx.app.evaluate(() => /** @type {any} */ (globalThis).__lateModelItems);
+  await expect.poll(menu).toBeDefined();
+  expect(await menu()).not.toContain('late-copy');
+
+  addModel('late-copy');
+
+  await expect.poll(menu).toContain('late-copy');
+});
 test('lists the Import submenu and imports a Cubism folder picked in the dialog', async () => {
   expect(await importMenu()).toEqual({
     enabled: true,

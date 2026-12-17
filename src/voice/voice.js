@@ -12,7 +12,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { migrateLegacyConfigSafely, updateTtsConfig } from '../shared/config.js';
+import { isDeepStrictEqual } from 'node:util';
+import { loadRawConfig, migrateLegacyConfigSafely, updateTtsConfig } from '../shared/config.js';
+import { withFileLock } from '../shared/file-lock.js';
 import { voiceCodec } from '../main/voices.js';
 import { RESERVED_NAME } from '../shared/models.js';
 import { isObject } from '../shared/motions.js';
@@ -90,6 +92,8 @@ export function localArgs(config) {
  * @typedef {{
  *   pid?: number,
  *   unref: () => void,
+ *   ref?: () => void,
+ *   kill?: (signal: NodeJS.Signals) => boolean,
  *   once?: (event: string, listener: (...args: any[]) => void) => unknown,
  * }} SpawnedChild
  */
@@ -147,6 +151,11 @@ export async function startEngine(config, deps) {
     }
     if (await deps.up()) return { ok: true, message: `engine up on port ${config.port}${note}` };
     await new Promise((resolve) => setTimeout(resolve, deps.pollMs ?? 1000));
+  }
+  // Stop a timed-out child before a rollback starts another server on the same port.
+  if (!proc.exited && child.once && child.kill?.('SIGKILL')) {
+    child.ref?.();
+    await new Promise((resolve) => child.once?.('exit', () => resolve(undefined)));
   }
   return {
     ok: false,
@@ -238,17 +247,20 @@ export function stopSpeechEngine(stateDir, deps = {}) {
  *   claim?: typeof claimGeneration,
  *   stopDeadlineMs?: number,
  * }} deps
- * @returns {Promise<string>}
+ * @returns {Promise<StartResult>}
  */
 export async function reloadEngine(config, stateDir, deps) {
   stopSpeechEngine(stateDir, { stop: deps.stop, claim: deps.claim });
   const pollMs = deps.pollMs ?? 200;
   const stopDeadline = Date.now() + (deps.stopDeadlineMs ?? 15_000);
   while (Date.now() < stopDeadline) {
-    if (!(await deps.up())) return (await startEngine(config, deps)).message;
+    if (!(await deps.up())) return startEngine(config, deps);
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
-  return `previous engine did not stop on port ${config.port}; run voice.js off and retry`;
+  return {
+    ok: false,
+    message: `previous engine did not stop on port ${config.port}; run voice.js off and retry`,
+  };
 }
 
 /**
@@ -525,31 +537,38 @@ export function parseImportArgs(argv) {
   }
   const stem = path
     .basename(audioPath, path.extname(audioPath))
-    .replace(/[^A-Za-z0-9_-]+/g, '-')
+    .normalize()
+    .replace(/[^\p{L}\p{M}\p{N}_-]+/gu, '-')
     .replace(/^-+|-+$/g, '');
-  const explicit = name !== undefined;
-  let resolvedName = (name ?? (stem || 'custom')).trim();
-  if (!explicit) {
-    resolvedName = resolvedName.slice(0, 80);
-    if (Object.hasOwn(VOICE_PRESETS, resolvedName.toLowerCase())) {
-      resolvedName = `${resolvedName.slice(0, 80 - '-custom'.length)}-custom`;
+  let resolvedName =
+    name?.trim() ??
+    Array.from(stem || 'custom')
+      .slice(0, 80)
+      .join('');
+  while (out === undefined && Buffer.byteLength(`${resolvedName}.voice.gguf`) > 255) {
+    if (name !== undefined) {
+      throw new Error(
+        `invalid voice name "${resolvedName}": the file name would exceed 255 bytes\nFix: pass a shorter --name`
+      );
     }
+    resolvedName = resolvedName.replace(/.$/u, '');
   }
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(resolvedName)) {
-    throw new Error(
-      `invalid voice name "${resolvedName}": use letters, digits, hyphens, or underscores (max 80)`
-    );
+  const preset = resolvedName.toLowerCase();
+  if (Object.hasOwn(VOICE_PRESETS, preset)) {
+    if (name !== undefined) {
+      throw new Error(
+        `invalid voice name "${resolvedName}": it matches the built-in preset "${preset}"\nFix: pass another --name (e.g. ${resolvedName}-custom)`
+      );
+    }
+    resolvedName += '-custom';
   }
   if (RESERVED_NAME.test(resolvedName)) {
     throw new Error(
       `invalid voice name "${resolvedName}": it is a Windows reserved device name\nFix: pass another --name`
     );
   }
-  const preset = resolvedName.toLowerCase();
-  if (Object.hasOwn(VOICE_PRESETS, preset)) {
-    throw new Error(
-      `invalid voice name "${resolvedName}": it matches the built-in preset "${preset}"\nFix: pass another --name (e.g. ${resolvedName}-custom)`
-    );
+  if (!OWN_VOICE_NAME.test(resolvedName)) {
+    throw new Error(`invalid voice name "${resolvedName}": use a folder-safe name (max 80)`);
   }
   return {
     audioPath,
@@ -1224,26 +1243,9 @@ export function modelPresetLines(config) {
  * @param {{ pollMs?: number, staleMs?: number }} [options]
  * @returns {Promise<T>}
  */
-export async function withEngineLock(stateDir, fn, { pollMs = 200, staleMs = 5 * 60_000 } = {}) {
-  const lock = path.join(stateDir, 'engine.lock');
-  fs.mkdirSync(stateDir, { recursive: true });
-  for (;;) {
-    try {
-      fs.closeSync(fs.openSync(lock, 'wx'));
-      break;
-    } catch (error) {
-      if (/** @type {NodeJS.ErrnoException} */ (error).code !== 'EEXIST') throw error;
-      const stat = fs.statSync(lock, { throwIfNoEntry: false });
-      if (!stat) continue;
-      if (Date.now() - stat.mtimeMs > staleMs) fs.rmSync(lock, { force: true });
-      else await new Promise((resolve) => setTimeout(resolve, pollMs));
-    }
-  }
-  try {
-    return await fn();
-  } finally {
-    fs.rmSync(lock, { force: true });
-  }
+export function withEngineLock(stateDir, fn, options) {
+  // Replacement and rollback can each wait three minutes for startup, plus shutdown.
+  return withFileLock(path.join(stateDir, 'engine.lock'), fn, { staleMs: 10 * 60_000, ...options });
 }
 
 /* c8 ignore start -- CLI entry point: real processes, network, and audio; exercised by hand (plan steps 5 and 7) */
@@ -1277,18 +1279,24 @@ const engineDeps = (config) => ({
   exists: (/** @type {string} */ f) => fs.existsSync(f),
 });
 
+const ENGINE_DOWN = 'engine is down: run voice.js on to start it';
+
+/** Reloads a running engine and reports the result. @param {VoiceConfig} config */
+async function reloadRunningEngine(config) {
+  const result = await reloadEngine(config, STATE_DIR, engineDeps(config));
+  if (!result.ok) throw new Error(result.message);
+  console.log(result.message);
+}
+
 /**
- * After a config change: reload the engine when it runs and `changed`, print `same` when it runs
- * unchanged, and say so when it is down.
+ * After a config change, reload a running engine if needed and report if it is down.
  *
  * @param {VoiceConfig} config
  * @param {boolean} changed
- * @param {string} [same]
  */
-async function reloadIfUp(config, changed, same) {
-  if (!(await engineUp(config.port))) console.log('engine is down: run voice.js on to start it');
-  else if (changed) console.log(await reloadEngine(config, STATE_DIR, engineDeps(config)));
-  else if (same) console.log(same);
+async function reloadIfUp(config, changed) {
+  if (!(await engineUp(config.port))) console.log(ENGINE_DOWN);
+  else if (changed) await reloadRunningEngine(config);
 }
 
 /** False, after saying so on stderr, when the engine is down. @param {VoiceConfig} config */
@@ -1326,6 +1334,69 @@ const modelChanged = (prev, next) =>
   prev.engine !== next.engine ||
   prev.device !== next.device ||
   prev.voiceFile !== next.voiceFile;
+
+/**
+ * Revert the settings changed by a failed engine switch, retaining concurrent edits.
+ * @param {string} file
+ * @param {Record<string, any>} previous
+ * @param {Record<string, any>} saved
+ */
+function restoreTts(file, previous, saved) {
+  updateTtsConfig(file, (current) => {
+    for (const key of new Set([...Object.keys(previous), ...Object.keys(saved)])) {
+      if (!isDeepStrictEqual(current[key], saved[key])) continue;
+      if (Object.hasOwn(previous, key)) current[key] = previous[key];
+      else delete current[key];
+    }
+    return current;
+  });
+}
+
+/**
+ * Change the configured model and reload a running engine, restoring its settings on failure.
+ * @param {VoiceConfig} prev
+ * @param {ReturnType<typeof parseModelOptions>} opts
+ * @param {string} configFile
+ * @param {'model' | 'on'} command
+ */
+async function changeModel(prev, opts, configFile, command) {
+  const model = opts.model === undefined ? prev.model : resolveModelPreset(opts.model).model;
+  if (isPddModel(model)) {
+    const version = spawnSync(prev.speech, ['--version'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      windowsHide: true,
+    });
+    const match = /\bspeech\.cpp\s+(\d+)\.(\d+)/i.exec(`${version.stdout}\n${version.stderr}`);
+    if (match && Number(match[1]) === 0 && Number(match[2]) < 19) {
+      throw new Error('PDD models require speech.cpp 0.19.0 or later\nFix: run speech update');
+    }
+  }
+  const previous = loadRawConfig(configFile).tts ?? {};
+  const applied = applyModelConfig(DIR, opts, { configFile });
+  const config = loadConfig(configFile, { voiceDir: DIR });
+  printModel(command === 'model' ? 'config.json updated' : 'model', applied);
+  const changed = modelChanged(prev, config);
+  const running = (changed || command === 'model') && (await engineUp(config.port));
+  if (!changed || !running) {
+    if (command === 'model') {
+      console.log(
+        running ? `engine already running with ${path.basename(config.model)}` : ENGINE_DOWN
+      );
+    }
+    return { config, reloaded: false };
+  }
+  const saved = loadRawConfig(configFile).tts ?? {};
+  try {
+    await reloadRunningEngine(config);
+  } catch (error) {
+    restoreTts(configFile, previous, saved);
+    const restored = await startEngine(prev, engineDeps(prev));
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`${message}\nPrevious model: ${restored.message}`, { cause: error });
+  }
+  return { config, reloaded: true };
+}
 
 /**
  * Write a job file and run say.js in the foreground.
@@ -1439,15 +1510,7 @@ async function main() {
       console.log(modelPresetLines(config).join('\n'));
       return 0;
     }
-    const prev = config;
-    const applied = applyModelConfig(DIR, opts, { configFile });
-    config = loadConfig(configFile, { voiceDir: DIR });
-    printModel('config.json updated', applied);
-    await reloadIfUp(
-      config,
-      modelChanged(prev, config),
-      `engine already running with ${path.basename(config.model)}`
-    );
+    await changeModel(config, opts, configFile, 'model');
     return 0;
   }
   if (command === 'voice') {
@@ -1491,14 +1554,7 @@ async function main() {
       opts.steps !== undefined ||
       opts.codecDecoder !== undefined
     ) {
-      const prev = config;
-      const applied = applyModelConfig(DIR, opts, { configFile });
-      config = loadConfig(configFile, { voiceDir: DIR });
-      printModel('model', applied);
-      if (modelChanged(prev, config) && (await engineUp(config.port))) {
-        console.log(await reloadEngine(config, STATE_DIR, engineDeps(config)));
-        reloaded = true;
-      }
+      ({ config, reloaded } = await changeModel(config, opts, configFile, 'on'));
     }
     if (!reloaded) {
       const started = await startEngine(config, engineDeps(config));
@@ -1569,7 +1625,18 @@ async function main() {
       return 1;
     }
     const outPath = importOutPath(parsed);
+    const folder = path.dirname(outPath);
+    fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+    const collision = `voice "${parsed.name}" already exists\nFix: rename the sample or pass a different --name`;
+    if (parsed.out === undefined) {
+      const key = path.basename(outPath).normalize().toLowerCase();
+      if (fs.readdirSync(folder).some((file) => file.normalize().toLowerCase() === key)) {
+        throw new Error(collision);
+      }
+    }
     const { wavPath, cleanup } = ensureWav(audioPath, config.engine === 'irodori' ? 48000 : 44100);
+    let stage;
+    let keepStage = false;
     try {
       let transcript = '';
       if (config.engine !== 'irodori') {
@@ -1595,11 +1662,12 @@ async function main() {
           console.log(`auto-transcribed: ${transcript}`);
         }
       }
-      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      stage = fs.mkdtempSync(path.join(folder, '.echan-voice-'));
+      const encoded = path.join(stage, 'encoded.voice.gguf');
       const [cmd, args] = importArgs(config, {
         wavPath,
         transcript,
-        outPath,
+        outPath: encoded,
         lufs: parsed.lufs,
         keepLoudness: parsed.keepLoudness,
       });
@@ -1611,23 +1679,59 @@ async function main() {
       }
       const status = res.status ?? 1;
       if (status !== 0) return status;
-      console.log(`voice file created: ${outPath}`);
+      const backup =
+        parsed.out !== undefined && parsed.use && fs.lstatSync(outPath, { throwIfNoEntry: false })
+          ? path.join(stage, 'previous.voice.gguf')
+          : null;
+      if (backup) fs.cpSync(outPath, backup, { verbatimSymlinks: true });
+      if (parsed.out === undefined) {
+        try {
+          fs.copyFileSync(encoded, outPath, fs.constants.COPYFILE_EXCL);
+        } catch (error) {
+          if (/** @type {NodeJS.ErrnoException} */ (error).code === 'EEXIST')
+            throw new Error(collision, { cause: error });
+          throw error;
+        }
+      } else fs.renameSync(encoded, outPath);
       if (parsed.use) {
-        const applied = applyVoiceConfig(
-          DIR,
-          {
-            voice: parsed.name,
-            voiceFile: outPath,
-          },
-          { configFile }
-        );
-        console.log(
-          `config.json updated: voice="${applied.voice}", voiceFile="${applied.voiceFile}"`
-        );
-        // The file was just (re)written, so reload even when voice and voiceFile are unchanged.
-        const next = loadConfig(configFile, { voiceDir: DIR });
-        await reloadIfUp(next, true);
+        const previous = loadRawConfig(configFile).tts ?? {};
+        let saved;
+        let reloading = false;
+        try {
+          const applied = applyVoiceConfig(
+            DIR,
+            { voice: parsed.name, voiceFile: outPath },
+            { configFile }
+          );
+          saved = loadRawConfig(configFile).tts ?? {};
+          const next = loadConfig(configFile, { voiceDir: DIR });
+          reloading = true;
+          // The file was just written, so reload even if the voice name and file path are unchanged.
+          await reloadIfUp(next, true);
+          console.log(`voice file created: ${outPath}`);
+          console.log(
+            `config.json updated: voice="${applied.voice}", voiceFile="${applied.voiceFile}"`
+          );
+        } catch (error) {
+          try {
+            if (backup) fs.renameSync(backup, outPath);
+            else fs.rmSync(outPath, { force: true });
+          } catch (rollback) {
+            keepStage = Boolean(backup);
+            console.error(
+              `Could not restore voice file: ${/** @type {Error} */ (rollback).message}`
+            );
+            if (backup) console.error(`Previous voice backup: ${backup}`);
+          }
+          if (saved) restoreTts(configFile, previous, saved);
+          if (reloading) {
+            const restored = await startEngine(config, engineDeps(config));
+            console.log(`Previous voice: ${restored.message}`);
+          }
+          throw error;
+        }
       } else {
+        console.log(`voice file created: ${outPath}`);
         const rel = path.relative(DIR, outPath);
         const shown =
           rel && !rel.startsWith('..') && !path.isAbsolute(rel)
@@ -1639,6 +1743,7 @@ async function main() {
       }
       return 0;
     } finally {
+      if (stage && !keepStage) fs.rmSync(stage, { recursive: true, force: true });
       cleanup();
     }
   }

@@ -57,7 +57,7 @@ overrides it for one launch. Imported voice files live beside them in
 are read (up to 256 MB of HTML); the viewer's own JavaScript and WASM are never executed or copied
 — the bundled runtime is written and validates the rig. Files are staged in a private sibling
 folder and moved into place file by file: an existing folder keeps unrelated files, generated
-files are overwritten with a backup restored if the import fails, and a new folder appears
+files are overwritten with a backup restored if writing or activating the replacement fails, and a new folder appears
 atomically, so a failed import leaves no partial model folder. Folder files are owner-only
 (0700/0600). The folder name is the source's name (`Echan.html` → `Echan`,
 the single `.model3.json` stem for a folder, else the folder name) cleaned of path-forbidden
@@ -68,6 +68,7 @@ running app to reload it; `--out <dir>` writes straight to a folder without chan
 `echan model` lists the installed runnable models (a folder needs `p2l.js`, `p2l_runtime.wasm`,
 `rig.json`, and `rig.p2lrt`) with the active one marked; `echan model <name>` saves the choice in
 `config.json` and reloads a running app. The tray's **Model** radio submenu switches the same way.
+If speech is playing, wait for it to finish before switching.
 The tray's **Import** submenu picks a Cubism folder, viewer HTML, or voice sample with
 `dialog.showOpenDialog` and runs the same CLI import (`echan import <path>` or `echan voice import
 <audio> --use`), keeping the Import/Model/Voice menus disabled until it exits and showing a failure
@@ -108,8 +109,9 @@ CEXT ROLE EXPR HITA POSE UDAT META` and companions: `motion3.json` → `CLIP`/`C
   (`""`, common in VTube Studio exports) names each clip from its motion file stem
   (`mtnBody_angry`, duplicate stems suffixed `#1`). Ids stay unique across named groups and file
   stems in either order. `rig.json` `clipAliases` maps each named group to its first clip so
-  `echan clip Idle` works; unnamed groups have no alias and play by id. Expressions keep the
-  PSD2Live id convention (file stem, `layout.smile.exp3.json` → `smile`).
+  `echan clip Idle` works. If a group alias shadows a clip id, `echan rig` lists a `raw:` reference
+  for that clip. Expressions keep the PSD2Live id convention (file stem,
+  `layout.smile.exp3.json` → `smile`).
 - Inactivity: when a band binding value leaves its key range, Cubism hides that mesh or deformer
   (and its descendants). The converter adds guard keys around the Cubism thresholds
   `f32(first - 10^-decimals)` and `f32(last + 10^-decimals)` with opacity or glue intensity 0,
@@ -213,6 +215,8 @@ Routes: `GET /v1/health`, `/v1/rig`, `/v1/state`, `/v1/cues`, `/v1/snapshot?scal
 loads the new model in the window first, and only then saves it in `config.json`, answering
 `{"ok":true,"model":"<name>","dir":"<folder>"}`; a failed load restores the previous model and
 leaves `config.json` unchanged, and an unknown or invalid name is a 400 with a `fix`.
+`{"reload":"<name>"}` redraws the active folder if it matches the named library folder, without
+saving a model selection.
 `/v1/health` reports `model` (the active folder) and `modelName` (its library name, or `null` for
 an `ECHAN_MODEL` folder outside the library).
 
