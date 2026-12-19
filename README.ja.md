@@ -99,6 +99,14 @@ node cli/echan.js voice off    # or avatar off; any of the four mixes works
 
 フックは各イベントを小さなバックグラウンドプロセス（デーモン）に渡し、返答を 1 件ずつ読み上げます。新しい返答が届くと、再生中の音声は停止します。音声がオンの状態でエンジンが停止している場合は、まずエンジンを起動します（その返答はモデルの読み込み完了を待ちます。起動に失敗した場合は 1 分待ってから再試行し、その間はセリフ枠で表示します）。状態の確認には `node cli/echan.js daemon status` を使います。音声設定は `src/voice/config.json`（Git 管理対象外）に保存されます。詳細は [docs/voice.md](docs/voice.md) を参照してください。
 
+Claude Code または Codex が `PermissionRequest` を送信すると、エーちゃんは `approval` のキューを再生し、モデルを呼び出さずにツールの種類に応じた定型文を読み上げます。Codex ではプロンプトを表示せずに自動で審査することもあるため、コマンドの場合は「おじさん、コマンドの許可を確認中だよ」と伝えます。Claude Code と DSH のネイティブプラグインでは「おじさん、コマンドの許可待ちだよ」と伝えます。agy には承認フックがありません。アバターとセリフ枠がオンなら、音声がオフのときも、エンジンの起動中や再生前に音声合成が失敗したときも、セリフ枠に全文が表示されます。
+
+### 更新後に承認通知を有効にする手順
+
+1. フックを直接インストールした場合は、前回と同じ範囲と対象 CLI を指定して `node cli/echan.js install` をもう一度実行してください。kyoten を使う場合は、先に kyoten を更新し、後述の手順でフックとスキルのコピーを更新してください。Codex では `/hooks` で新しいフックの信頼を許可してください。DSH を使っている場合は再起動してください。
+2. 更新した echan のクローンで `node cli/echan.js daemon stop` を実行してください。次のイベントで新しいデーモンが起動します。
+3. アバターが起動している場合は、`node cli/echan.js avatar off` を実行し、終了を待ってから `node cli/echan.js avatar on` を実行して新しいキューを読み込んでください。
+
 ## 使い方
 
 - ドラッグで移動し、アバター上でマウスホイールをスクロールすると拡大・縮小（50〜200 %）できます。ウィンドウの右下角の位置は維持されます。
@@ -160,7 +168,7 @@ pnpm plugin run echan fetch                 # the E-chan model (verified against
 pnpm plugin run echan voice on              # and/or avatar on
 ```
 
-公式版 DSH を使う場合は、`pnpm plugin run echan install --harness dsh --scope global` を実行し、DSH を再起動してください。ほかの CLI のフックは kyoten が管理しているため、この構成では `install` はそれらのインストールを拒否します。プロンプト時の通知は kyoten の `prompt` プラグインイベント経由で行われ、`pnpm plugin run echan <command>` の形式でコマンドを案内します。このイベントに対応していない古いバージョンの kyoten では `hook.json` が拒否されるため、先に kyoten を更新してください。
+公式版 DSH を使う場合は、`pnpm plugin run echan install --harness dsh --scope global` を実行し、DSH を再起動してください。ほかの CLI のフックは kyoten が管理しているため、この構成では `install` はそれらのインストールを拒否します。プロンプト時の通知は kyoten の `prompt` プラグインイベント経由で行われ、`pnpm plugin run echan <command>` の形式でコマンドを案内します。Claude Code と Codex の承認プロンプトは `approval` イベントを使います（DSH の承認は上記のネイティブプラグインが通知します）。これらのイベントに対応していない古いバージョンの kyoten では `hook.json` が拒否されるため、先に kyoten を更新してください。
 
 kyoten は DSH ブリッジから受け取ったフィールドをそのまま転送します。現在のセッションで選択したモデルを要約にも使うには、上記のネイティブプラグインをインストールしてください。古いブリッジが返信本文に `dsh_model` を付けずに送信する場合は、**Summary settings… → DSH → DSH profile** に `web` などの既存のプロファイルを指定することもできます。その場合は、プロファイルに保存されたデフォルトのモデルが使われます。どちらも設定しない場合、エーちゃんは返信の冒頭の数文を使います。
 

@@ -99,6 +99,14 @@ node cli/echan.js voice off    # or avatar off; any of the four mixes works
 
 Hook 會將每個事件交給輕量級背景處理程序（常駐程式 daemon），一次只朗讀一則回覆：當新回覆到來時，會中斷正在播放的內容。若已開啟語音但引擎尚未啟動，常駐程式會先啟動語音引擎（該則回覆會等待模型載入完成；若啟動失敗，則會等待一分鐘後再重試，期間先以對話框顯示內容）。可透過 `node cli/echan.js daemon status` 檢查其狀態。語音設定位於 `src/voice/config.json`（已由 git 忽略），詳見 [docs/voice.md](docs/voice.md)。
 
+當 Claude Code 或 Codex 送出 `PermissionRequest` 時，E-chan 會播放 `approval` 動作提示，並依工具類型朗讀固定短句，不會呼叫模型。Codex 有時會自動審查請求而不顯示提示，因此遇到指令時，E-chan 會說「おじさん、コマンドの許可を確認中だよ」。使用 Claude Code 或 DSH 原生外掛時，她會說「おじさん、コマンドの許可待ちだよ」。agy 沒有核准 hook。只要開啟桌面角色和對話框，即使語音已關閉、引擎正在啟動，或語音合成在播放前失敗，對話框仍會顯示完整的句子。
+
+### 更新後啟用核准通知的步驟
+
+1. 如果是獨立安裝的 hook，請指定與上次相同的安裝範圍和目標 CLI，再次執行 `node cli/echan.js install`。如果使用 kyoten，請先更新 kyoten，再依照下方說明更新 hook 和技能的複本。在 Codex 中，請以 `/hooks` 將新的 hook 設為信任。如果使用 DSH，請重新啟動 DSH。
+2. 在更新後的 echan clone 中執行 `node cli/echan.js daemon stop`。下次觸發事件時，新的常駐程式就會啟動。
+3. 如果桌面角色正在執行，請先執行 `node cli/echan.js avatar off`，等桌面角色結束後再執行 `node cli/echan.js avatar on`，以載入新的動作提示。
+
 ## 操作方式
 
 - 拖曳角色即可移動位置；將滑鼠移到她上方滾動滾輪可縮放大小（50–200%），視窗會固定以右下角為基準縮放。
@@ -160,7 +168,7 @@ pnpm plugin run echan fetch                 # the E-chan model (verified against
 pnpm plugin run echan voice on              # and/or avatar on
 ```
 
-如果使用官方版 DSH，請執行 `pnpm plugin run echan install --harness dsh --scope global`，然後重新啟動 DSH。其他 CLI 的 hook 已由 kyoten 管理，因此透過 kyoten 執行 `install` 時，系統會拒絕安裝這些 hook。提示詞提醒會透過 kyoten 的 `prompt` 外掛事件傳遞，並指示代理程式使用 `pnpm plugin run echan <command>`；若 kyoten 版本過舊而尚未支援該事件，將會拒絕載入 `hook.json`，請先更新 kyoten。
+如果使用官方版 DSH，請執行 `pnpm plugin run echan install --harness dsh --scope global`，然後重新啟動 DSH。其他 CLI 的 hook 已由 kyoten 管理，因此透過 kyoten 執行 `install` 時，系統會拒絕安裝這些 hook。提示詞提醒會透過 kyoten 的 `prompt` 外掛事件傳遞，並指示代理程式使用 `pnpm plugin run echan <command>`；Claude Code 與 Codex 的核准提示則使用 `approval` 事件（DSH 的核准提示由上述原生外掛通知）。若 kyoten 版本過舊而尚未支援這些事件，將會拒絕載入 `hook.json`，請先更新 kyoten。
 
 kyoten 會原樣轉送 DSH 橋接程式提供的欄位。若要使用目前工作階段中選取的模型產生摘要，請安裝上述原生外掛。如果舊版橋接程式傳送回覆文字時未附上 `dsh_model`，也可以在 **Summary settings… → DSH → DSH profile** 指定現有的設定檔（例如 `web`）。此時會使用該設定檔儲存的預設模型。若兩者皆未設定，E-chan 會使用回覆開頭的幾句話。
 

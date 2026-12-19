@@ -144,6 +144,22 @@ a new reply stops the one playing. With voice on and the engine stopped, it star
 using the dialogue box meanwhile). `node cli/echan.js daemon status` inspects it. Voice settings
 live in `src/voice/config.json` (git-ignored); see [docs/voice.md](docs/voice.md).
 
+When Claude Code or Codex sends `PermissionRequest`, E-chan plays her `approval` cue and says a
+fixed line for the tool type without a model call. Codex can review a request automatically
+without showing a prompt, so she says 「おじさん、コマンドの許可を確認中だよ」 for a command.
+Claude Code and the native DSH plugin use 「おじさん、コマンドの許可待ちだよ」. agy has no
+approval hook. With the avatar and dialogue box enabled, the full line appears even if voice
+is off, the engine is starting, or synthesis fails before playback.
+
+### Upgrading to approval notifications
+
+1. For standalone hooks, repeat your original `node cli/echan.js install` command with the same
+   scope and harnesses. For kyoten, update kyoten first, then refresh the copied hook and skill
+   as described below. Trust the new Codex hook with `/hooks` and restart DSH if you use it.
+2. In the updated echan clone, run `node cli/echan.js daemon stop`. The next event starts the new daemon.
+3. If the avatar is running, run `node cli/echan.js avatar off`, wait for it to quit, then run
+   `node cli/echan.js avatar on` to load the new cue.
+
 ## Using her
 
 - Drag her to move; scroll the mouse wheel over her to resize (50–200 %); the window keeps its
@@ -230,8 +246,10 @@ pnpm plugin run echan voice on              # and/or avatar on
 For stock DSH, run `pnpm plugin run echan install --harness dsh --scope global` and
 restart DSH. kyoten already manages the other CLI hooks, so `install` refuses those
 on this path. The prompt reminder
-comes through kyoten's `prompt` plugin event and names `pnpm plugin run echan <command>`; a kyoten
-version older than that event rejects `hook.json`, so update kyoten first.
+comes through kyoten's `prompt` plugin event and names `pnpm plugin run echan <command>`, and
+Claude Code and Codex approval prompts use kyoten's `approval` event (DSH announces its own approval
+prompts through the native plugin above); a kyoten version older than those events rejects
+`hook.json`, so update kyoten first.
 
 kyoten forwards the fields supplied by the DSH bridge. To follow the model selected in the
 current session, install the native plugin above. If an older bridge sends reply text without
