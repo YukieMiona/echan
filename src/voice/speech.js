@@ -32,6 +32,28 @@ const TABLE_DELIMITER = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$/;
 const BOX_FRAME = /[│┃║├┤┬┴┼└┘┌┐┏┓┗┛┣┫┳┻╋╔╗╚╝╠╣╦╩╬]/;
 // One code point each: pictographs, card-suit hearts, and the emoji joiners (VS16 U+FE0F, ZWJ U+200D).
 const PICTOGRAPHS = /(?:[\p{Extended_Pictographic}♡♢♤♧]|\uFE0F|\u200D)/gu;
+/** Scoped tags Irodori-TTS v5 defines (`<name>…</name>`); a script line may use them directly. */
+export const V5_SCOPED_TAGS = new Set([
+  'soft',
+  'whisper',
+  'slow',
+  'fast',
+  'forceful',
+  'emphasis',
+  'stress',
+]);
+const SCOPED_NAMES = [...V5_SCOPED_TAGS].join('|');
+const SCOPED_TAG_RE = new RegExp(`</?(?:${SCOPED_NAMES})>`, 'g');
+const SCOPED_TOKEN_RE = new RegExp(`</?(${SCOPED_NAMES})>`, 'g');
+const EMPTY_SCOPE_RE = new RegExp(`<(${SCOPED_NAMES})>\\s*</\\1>`, 'g');
+const HTML_BLOCK = /<([a-z][\w-]*)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
+// Only an identifiable link destination takes precedence over scripted dialogue.
+const LINK_TARGET =
+  /^(?:[a-z][\w+.-]*:\/\/|mailto:|tel:|#|(?:\.{0,2}|[a-z]:)[/\\])|^[^\s?#]+\.[a-z][a-z\d]*(?:[?#].*)?$/i;
+const SCRIPT_HTML_BLOCK = new RegExp(`(?!<(?:${SCOPED_NAMES})>)${HTML_BLOCK.source}`, 'gi');
+// Include opening punctuation up to the first spoken letter or number.
+const TAG_RUN = /(?:(?:\[[^\]\n]*\]|<[^>\n]*>)[^\p{L}\p{N}[<]*)+/gu;
+const SCRIPT_TAG_RE = new RegExp(`\\[[^\\]\\n]*\\]|</?(?:${SCOPED_NAMES})>`);
 
 /**
  * Share of letters that are kana or kanji; 0 when there are no letters.
@@ -211,10 +233,10 @@ export function stripPaths(text) {
  * markdown symbols, pictographs, and secrets.
  *
  * @param {string} text
- * @param {{ clean?: boolean, keepNumbers?: boolean }} [options] `clean`: `redactSecrets(text)` already returned `text`
+ * @param {{ clean?: boolean, keepNumbers?: boolean, keepScopes?: boolean, isTag?: (tag: string) => boolean }} [options] `clean`: `redactSecrets(text)` already returned `text`; `keepScopes`: keep v5 scoped tags (`<soft>…</soft>`)
  * @returns {string}
  */
-function stripMarkup(text, { clean = false, keepNumbers = false } = {}) {
+function stripMarkup(text, { clean = false, keepNumbers = false, keepScopes = false, isTag } = {}) {
   const kept = [];
   let fence = null;
   let table = false;
@@ -270,11 +292,18 @@ function stripMarkup(text, { clean = false, keepNumbers = false } = {}) {
     safe
       .split(REDACTED)
       .join(' ')
-      .replace(/<([a-z][\w-]*)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
-      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-      .replace(/https?:\/\/[^\s()（）「」、。]+/g, ' ')
+      .replace(keepScopes ? SCRIPT_HTML_BLOCK : HTML_BLOCK, ' ')
+      .replace(/<[^>]+>/g, (tag) => {
+        const scoped = /^<(\/?)([a-z][\w-]*)>$/.exec(tag);
+        return keepScopes && scoped && V5_SCOPED_TAGS.has(scoped[2]) ? tag : ' ';
+      })
+      .replace(/(!?)\[([^\]]*)\]\(([^)]*)\)/g, (match, image, label, target) => {
+        // In a script, [soft inhale](Are you awake?) is dialogue. Still strip
+        // actual Markdown destinations such as URLs, paths and anchors.
+        if (isTag?.(`[${label}]`) && !LINK_TARGET.test(target.trim())) return match;
+        return image ? ' ' : label || match;
+      })
+      .replace(/https?:\/\/[^<\s()（）「」、。]+/g, ' ')
   );
   return (
     withoutPaths
@@ -293,7 +322,12 @@ function stripMarkup(text, { clean = false, keepNumbers = false } = {}) {
       // hashtag, "Q4_K_M" mumbled, a vowel-less word such as "pnpm" cut short.
       .replace(/#(?=\d)/g, '')
       .replace(/(?<=[A-Za-z0-9])_(?=[A-Za-z0-9])/g, ' ')
-      .replace(/\b[bcdfghjklmnpqrstvwxz]{2,6}\b/g, (word) => word.toUpperCase())
+      .replace(
+        keepScopes
+          ? /\[[^\]\n]*\]|\b[bcdfghjklmnpqrstvwxz]{2,6}\b/g
+          : /\b[bcdfghjklmnpqrstvwxz]{2,6}\b/g,
+        (match) => (match.startsWith('[') ? match : match.toUpperCase())
+      )
       .replace(/[（(「『[]\s*[）)」』\]]/g, '')
   );
 }
@@ -336,31 +370,42 @@ const WORD_CHAR = /[A-Za-z0-9._-]/;
  *
  * @param {string} piece
  * @param {number} limit
+ * @param {boolean} protectTags
  * @returns {string[]}
  */
-function sliceLongPiece(piece, limit) {
+function sliceLongPiece(piece, limit, protectTags) {
   let rest = piece.trim();
-  const max = Number.isFinite(limit) ? Math.floor(limit) : Infinity;
-  if (max < 1) return rest ? [rest] : [];
+  const width = Number.isFinite(limit) ? Math.floor(limit) : Infinity;
+  if (width < 1) return rest ? [rest] : [];
   const parts = [];
-  while (rest.length > max) {
+  while (rest.length > width) {
+    // Adjacent tags describe the same words. If the prefix fills the budget,
+    // allow a normal chunk of speech after it instead of sending tags alone.
+    const spans = (protectTags ? [...rest.matchAll(TAG_RUN)] : []).map((m) => [
+      /** @type {number} */ (m.index),
+      /** @type {number} */ (m.index) + m[0].length,
+    ]);
+    const prefix = spans[0]?.[0] === 0 ? spans[0][1] : 0;
+    const max = prefix >= width ? prefix + width : width;
+    if (rest.length <= max) break;
     const minSoft = Math.max(1, Math.floor(max / 2));
+    const blocked = (/** @type {number} */ k) => spans.some(([s, e]) => k > s && k <= e);
     let cut = -1;
     let dropSep = false;
 
     // 1. Prefer punctuation / closing brackets / middle dot in the upper half.
     for (let k = max; k >= minSoft; k -= 1) {
-      if (DROP_BREAK.test(rest[k])) {
+      if (DROP_BREAK.test(rest[k]) && !blocked(k)) {
         cut = k;
         dropSep = true;
         break;
       }
       const ch = rest[k - 1];
-      if (SOFT_BREAK.test(ch)) {
+      if (SOFT_BREAK.test(ch) && !blocked(k)) {
         cut = k;
         break;
       }
-      if (DROP_BREAK.test(ch) && k > 1) {
+      if (DROP_BREAK.test(ch) && k > 1 && !blocked(k - 1)) {
         cut = k - 1;
         dropSep = true;
         break;
@@ -370,11 +415,11 @@ function sliceLongPiece(piece, limit) {
     // 2. Otherwise prefer a whitespace boundary in the upper half so early words are not orphaned.
     if (cut < 0) {
       for (let k = max; k >= minSoft; k -= 1) {
-        if (/\s/.test(rest[k])) {
+        if (/\s/.test(rest[k]) && !blocked(k)) {
           cut = k;
           break;
         }
-        if (k > 1 && /\s/.test(rest[k - 1])) {
+        if (k > 1 && /\s/.test(rest[k - 1]) && !blocked(k - 1)) {
           cut = k - 1;
           break;
         }
@@ -385,7 +430,7 @@ function sliceLongPiece(piece, limit) {
     if (cut < 0 && WORD_CHAR.test(rest[max - 1]) && WORD_CHAR.test(rest[max])) {
       let k = max - 1;
       while (k > 0 && WORD_CHAR.test(rest[k - 1])) k -= 1;
-      if (k > 0) cut = k;
+      if (k > 0 && !blocked(k)) cut = k;
     }
 
     // 4. Hard cut fallback (never split a UTF-16 surrogate pair).
@@ -393,7 +438,15 @@ function sliceLongPiece(piece, limit) {
       cut = max;
       dropSep = false;
       const code = rest.charCodeAt(cut - 1);
-      if (cut > 1 && code >= 0xd800 && code <= 0xdbff) cut -= 1;
+      // Keep the first spoken code point with its tags even if it needs two units.
+      if (code >= 0xd800 && code <= 0xdbff) cut += cut === prefix + 1 ? 1 : -1;
+    }
+
+    // 5. Never cut inside a [tag] or a <scoped> tag, or right after one.
+    const span = spans.find(([s, e]) => cut > s && cut <= e);
+    if (span) {
+      cut = span[0];
+      dropSep = false;
     }
 
     const head = (dropSep ? rest.slice(0, cut).replace(/[・\s]+$/, '') : rest.slice(0, cut)).trim();
@@ -412,9 +465,10 @@ function sliceLongPiece(piece, limit) {
  *
  * @param {string} text
  * @param {number} chunkChars
+ * @param {boolean} [protectTags]
  * @returns {string[]}
  */
-export function splitRequests(text, chunkChars) {
+export function splitRequests(text, chunkChars, protectTags = true) {
   const sentences = text
     .split(/\n+/)
     .flatMap(sentencesOf)
@@ -426,7 +480,7 @@ export function splitRequests(text, chunkChars) {
     const pieces = sentence.match(/[^、]+(?:、|$)/g) ?? [sentence];
     const out = [];
     for (const piece of pieces) {
-      const parts = sliceLongPiece(piece, chunkChars);
+      const parts = sliceLongPiece(piece, chunkChars, protectTags);
       for (let i = 0; i < parts.length; i += 1) {
         const part = parts[i];
         const last = out.length - 1;
@@ -434,7 +488,8 @@ export function splitRequests(text, chunkChars) {
           i === 0 &&
           last >= 0 &&
           out[last].endsWith('、') &&
-          out[last].length + part.length <= chunkChars
+          (out[last].length + part.length <= chunkChars ||
+            (protectTags && SCRIPT_TAG_RE.test(out[last]) && !hasSpeech(out[last])))
         ) {
           out[last] += part;
         } else {
@@ -446,20 +501,90 @@ export function splitRequests(text, chunkChars) {
   });
 }
 
+/** @param {string} text */
+const stripScriptTags = (text) => text.replace(SCOPED_TAG_RE, '').replace(/\[[^\]\n]*\]/g, '');
+
+/** Whether a request holds letters or numbers besides tags. @param {string} text */
+const hasSpeech = (text) => /[\p{L}\p{N}]/u.test(stripScriptTags(text));
+
+/**
+ * Keep trailing events, closing tags and punctuation with the preceding sentence.
+ * @param {string[]} requests
+ */
+function mergeEventRequests(requests) {
+  /** @type {string[]} */
+  const out = [];
+  for (const request of requests) {
+    if (out.length > 0 && !hasSpeech(request)) {
+      out[out.length - 1] += request;
+    } else {
+      out.push(request);
+    }
+  }
+  return out;
+}
+
+/**
+ * Makes every request carry its own scoped tags: scopes opened in an earlier request are
+ * reopened here, and scopes still open at its end are closed, so splitting a line into
+ * sentences never leaves a missing or stray `<name>` tag.
+ * @param {string[]} requests
+ */
+export function balanceScopes(requests) {
+  /** @type {string[]} */
+  const open = [];
+  /** @type {string[]} */
+  const out = [];
+  for (const request of mergeEventRequests(requests)) {
+    let body = open.map((name) => `<${name}>`).join('');
+    let last = 0;
+    for (const m of request.matchAll(SCOPED_TOKEN_RE)) {
+      body += request.slice(last, m.index);
+      last = /** @type {number} */ (m.index) + m[0].length;
+      const name = /** @type {string} */ (m[1]);
+      if (m[0].startsWith('</')) {
+        const at = open.lastIndexOf(name);
+        if (at < 0) continue;
+        open.splice(at, 1);
+        body += m[0];
+      } else {
+        open.push(name);
+        body += m[0];
+      }
+    }
+    body += request.slice(last);
+    body += [...open]
+      .reverse()
+      .map((name) => `</${name}>`)
+      .join('');
+    body = body.replace(EMPTY_SCOPE_RE, '');
+    if (hasSpeech(body) || /\[[^\]\n]*\]/.test(body)) out.push(body);
+  }
+  return out;
+}
+
 /**
  * A script is explicitly requested, so keep numbers and non-Japanese lines and apply no
  * reply-length limit. Still redact and shape the text before sending it to the engine.
  * For v5 scopes every stop ends the effect, even inside quotes or without a space.
+ * On Irodori-TTS v5 the line may keep the model's scoped tags (`<soft>…</soft>`, …) and
+ * free-form tags (`[gentle, breathy]`); every sentence carries its own scoped tags.
  * @param {string} text
  * @param {number} chunkChars
  * @param {boolean} scoped
+ * @param {boolean} [v5]
+ * @param {(tag: string) => boolean} [isTag]
  */
-export function scriptRequests(text, chunkChars, scoped) {
-  const prose = stripMarkup(text, { keepNumbers: true });
-  return splitRequests(
-    scoped ? prose.replace(/[。！？!?]+[」』）)】］\]]*/gu, '$&\n') : prose,
+export function scriptRequests(text, chunkChars, scoped, v5 = false, isTag) {
+  const shaped = stripMarkup(text, { keepNumbers: true, keepScopes: true, isTag });
+  const prose = v5 ? shaped : shaped.replace(SCOPED_TAG_RE, '');
+  const requests = splitRequests(
+    scoped || (v5 && prose.includes('<'))
+      ? prose.replace(/[。！？!?]+[」』）)】］\]]*/gu, '$&\n')
+      : prose,
     chunkChars
   );
+  return v5 ? balanceScopes(requests) : requests;
 }
 
 /**
@@ -476,7 +601,7 @@ export function toSpeech(text, config, options = {}) {
   if (japaneseShare(prose) < MIN_JAPANESE_SHARE) return [];
   const out = [];
   let total = 0;
-  for (const request of splitRequests(prose, config.chunkChars)) {
+  for (const request of splitRequests(prose, config.chunkChars, false)) {
     if (!hasJapanese(request)) continue;
     if (total + request.length > config.maxChars) break;
     out.push(request);

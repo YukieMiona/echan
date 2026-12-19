@@ -27,7 +27,8 @@ One GitHub repository, `shino369/echan`, gives a coding agent a voice and a body
 
 ## 2. Decisions
 
-- Name `echan` for the repo, the CLI, the kyoten plugin, and the skill.
+- Name `echan` for the repo, the CLI, the kyoten plugin, and the main skill; `asmr` for the
+  full-control ASMR and reading skill.
 - Voice and avatar ship together; voice-only stays possible.
 - GitHub only: a local clone or the kyoten plugin; no npx, no marketplace submission.
 - Program MIT; the E-chan model is a personal-use release asset (all rights reserved, credit
@@ -120,8 +121,8 @@ at the top level of `<data>/config.json`, mirrored in the avatar menu (`Voice`, 
   `post_tool`, `pre_tool`, and `approval` only log `control mode` — so no automatic replies,
   summaries, progress notes, dialogue box, or avatar hook cues run; the hook skips delivery too.
   The agent drives everything itself with `echan say "[tag]line" [--cue <name>|none] [--wait]`
-  (`POST /v1/say`): the line is shaped and split as written with its leading voice tag applied to
-  every sentence (no tagger, no summary), streamed through the runner to the app, and at each
+  (`POST /v1/say`). Only a configured leading voice tag repeats on every sentence. Native tags
+  stay where written. The runner streams the line to the app without a tagger or summary. At each
   take's audio offset its tagless text goes in the bubble and its tag's cue plays (`--cue`
   overrides it, `none` plays none; `POST /v1/chunk` carries the override). `--wait` holds the
   response until playback ends and reports `spoken`. `say` needs `control` and `voice` on, starts
@@ -167,9 +168,10 @@ daemon reads (`raw` slimmed), plus the harness and event the installer put on it
   is off, the engine is starting, or synthesis ends without audio, the enabled dialogue box shows
   the full line. The daemon shares one engine startup and never replays a displayed notice.
 - The `prompt` event never reaches the daemon. While the avatar is on, the hook answers it with a
-  one-line reminder of her cue names, state options, and commands, read from her motion set (only
+  one-line reminder of the voice and control switches, the `asmr` skill, how to start and end
+  a scripted reading, and her cue names, state options and commands. The motion set supplies only
   plain one-word names, each list capped, since a downloaded model's `motions.json` must not be
-  able to slip instructions into the agent's context). Installed directly, the hook prints it in
+  able to slip instructions into the agent's context. Installed directly, the hook prints it in
   the CLI's own format (`UserPromptSubmit` context; agy: a turn's first `PreInvocation`); under
   kyoten it answers `{"context": …}` and kyoten's dispatcher formats it.
 - The daemon decides everything else (modes, rate limits, the "busy" and "speaking" gates in the
@@ -190,6 +192,7 @@ echan/
   src/tools/              import-viewer, import-model + cubism/ (echan import)
   hooks/echan/            hook.json (kyoten format), hook.js (thin), cli.js (kyoten plugin CLI)
   skills/echan/           SKILL.md (avatar commands; voice needs no skill)
+  skills/asmr/            SKILL.md (full-control ASMR and reading script sessions)
   install/                claude, codex, agy, dsh targets and writers (§7.1)
   assets.json             release asset name, version, SHA-256
   motions.json            E-chan's motion set
@@ -218,14 +221,14 @@ behind them:
 - agy is offered at project scope only (`.agents/hooks.json`, verified live in kyoten) until its
   user-level hook point is verified.
 - Standalone global install and uninstall detect an existing DSH home directory. Explicit `--harness dsh --scope global` also allows installation before the first DSH launch and through kyoten. A single launch can use `--patch` instead.
-- Skills are copied, not linked, so a moved clone leaves no dangling link; re-running
-  `echan install` refreshes them. The copy's SKILL.md has kyoten's `pnpm plugin run echan` examples
-  (and the lead sentence) rewritten to `node "<clone>/cli/echan.js"` with forward slashes; the repo
-  copy stays in kyoten form for the kyoten plugin.
+- Skills (`skills/echan` and `skills/asmr`) are copied, not linked, so a moved clone leaves no
+  dangling link; re-running `echan install` refreshes them. Each copy's SKILL.md has kyoten's
+  `pnpm plugin run echan` examples (and the lead sentence) rewritten to `node "<clone>/cli/echan.js"`
+  with forward slashes; the repo copies stay in kyoten form for the kyoten plugin.
 
 ### 7.2 kyoten plugin
 
-- kyoten copies only `hooks/echan` and `skills/echan`. `pnpm plugin run echan setup --clone <dir>`
+- kyoten copies only `hooks/echan`, `skills/echan`, and `skills/asmr`. `pnpm plugin run echan setup --clone <dir>`
   adopts or clones the full repo there and runs its setup, which records the clone path in
   `<data>/install.json`; the copied hook and plugin CLI read it there, never from a socket answer.
 - `install` refuses to write CLI configs on this path (kyoten already wires them), so no CLI gets

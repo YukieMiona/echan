@@ -94,7 +94,11 @@ copied out of it, such as the kyoten plugin)
                                   Speak one line as written with its leading voice tag, no tagger
                                   and no summary, e.g. echan say "[囁き]しーっ……": the tagless text
                                   goes in the bubble and the tag's cue plays; --cue overrides the
-                                  cue (none plays none); --wait returns when the line finishes
+                                  cue (none plays none); --wait returns when the line finishes.
+                                  Inside the line, Irodori-TTS v5 takes English free-form tags
+                                  ([gentle, breathy], [soft inhalation]) and scoped tags (<soft>,
+                                  <slow>, …), Drama-3-Japanese its Japanese inline tags ([吐息], …);
+                                  tags stay out of the bubble
   avatar on|off                   Show E-chan on the desktop (starts the app), or quit her
   model [name]                    List installed models, or switch the avatar model (reloads the app)
   daemon status|stop              The background process that speaks: show it, or stop it
@@ -104,7 +108,7 @@ Setup
   setup [--voice-config <kyoten-voice config.json>]
                                   Record this clone, check what each mode needs (with Fix lines)
   install [--harness claude,codex,agy,dsh] [--scope global|project] [--project <dir>] [--yes]
-                                  Add the echan hook and skill to each CLI (asks for the scope;
+                                  Add the echan hook and skills to each CLI (asks for the scope;
                                   every changed file is backed up first). In a kyoten workspace it
                                   warns first: use the kyoten plugin there (--yes installs anyway)
                                   Global scope detects an existing DSH home. In kyoten or before
@@ -441,7 +445,7 @@ function kyotenWarning(project, scope) {
       : 'the global entries run here too, so it runs the hooks twice beside the plugin';
   return [
     `Warning: ${project} is a kyoten workspace. Add echan there as a kyoten plugin instead:`,
-    '  pnpm plugin add --url shino369/echan --hook echan --skill echan   # or --dir <clone>',
+    '  pnpm plugin add --url shino369/echan --hook echan --skill echan asmr   # or --dir <clone>',
     `kyoten then wires it into every CLI from git-ignored files. A direct install there: ${harm}.`,
   ].join('\n');
 }
