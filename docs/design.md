@@ -37,8 +37,7 @@ One GitHub repository, `shino369/echan`, gives a coding agent a voice and a body
   forwarding, a second rendering engine to verify, a Rust toolchain).
 - A plain Node daemon between the hooks and the app (§3.1, §3.2).
 - `echan install` asks for the scope, global or one project, for every CLI that has both.
-- dsh uses the Claude Code hook entries through the user's own bridge; `install` only prints the
-  note.
+- Stock DSH publishes session events to a native Cordis plugin. Custom Claude bridges that include reply text remain supported.
 - At most one low-tier model call per reply (§4).
 
 ## 3. Architecture
@@ -66,7 +65,7 @@ long-lived process removes all of that:
 - A new reply cancels the current one inside the queue: no PID files, no kill, no generation token.
 - Audio, sentence text, and tags leave the daemon in one stream with sample offsets, so the bubble
   and the face are aligned by construction.
-- Tagger, Jev, and writer warm state (HTTP keep-alive, local llama-server handles) is reused.
+- The daemon reuses HTTP connections to Jev and the local model server.
 
 The hook starts the daemon (detached) when it is not running and voice or avatar is enabled; the
 daemon exits after 30 min idle. `echan daemon status` shows it.
@@ -124,10 +123,9 @@ level of `<data>/config.json`, mirrored in the avatar menu (`Voice`, `Speech bub
   `tts.stopTimeoutMs` (15 s) for its port to stop answering and exits non-zero with a Fix line
   if it still answers. `bubble` and `progress` are left as they are.
 - Mute in the tray keeps lip sync and the bubble; it only silences output.
-- One low-tier model call per long reply at most: the writer (`spoken.writer`: Haiku, Luna,
-  Hydrogen, or a local model) returns tagged lines, spoken with voice on and shown as one or two
-  bubble lines with voice off. Each line's voice tag picks its cue through `motions.json` `tags`.
-  Short replies skip the call (Jev or rules).
+- Long replies use the same [per-harness writer](voice.md#summary-models-by-harness)
+  for speech and for one or two bubble lines with voice off. DSH can retry a rejected model
+  override on the original model. Each line's voice tag picks its cue through `motions.json` `tags`.
 
 ## 5. Events (the hook contract)
 
@@ -140,6 +138,13 @@ daemon reads (`raw` slimmed), plus the harness and event the installer put on it
 
 - kyoten's dispatcher payload (`{event, harness, session, raw}`) passes as is, so the same
   `hook.js` serves both install paths.
+- For replies and spoken progress, a detached helper inherits the invoking CLI's environment.
+  It binds the event's harness, model route and user settings to a private authenticated socket.
+  The daemon receives a writer ID and sends redacted prompts for summaries or tone tags.
+  Neither the environment nor executable paths travel with the event. The helper closes its
+  socket after playback or cancellation, with an idle timeout if the daemon disappears.
+- DSCC events carry a source marker. Only their DeepSeek writer uses the provider overrides.
+  A helper that starts playback clears those overrides before serving other events.
 - The daemon (`src/daemon/events.js`) maps each CLI's own hook names to `stop`, `post_tool`, or
   `pre_tool`, reads the reply (or the transcript), and redacts secrets before any text reaches a
   model, the engine, or the app.
@@ -191,7 +196,7 @@ behind them:
 - Codex reads `hooks.json` from every config layer; project hooks also need the project trusted.
 - agy is offered at project scope only (`.agents/hooks.json`, verified live in kyoten) until its
   user-level hook point is verified.
-- dsh is not written: it runs the Claude Code entries through the user's bridge.
+- Standalone global install and uninstall detect an existing DSH home directory. Explicit `--harness dsh --scope global` also allows installation before the first DSH launch and through kyoten. A single launch can use `--patch` instead.
 - Skills are copied, not linked, so a moved clone leaves no dangling link; re-running
   `echan install` refreshes them. The copy's SKILL.md has kyoten's `pnpm plugin run echan` examples
   (and the lead sentence) rewritten to `node "<clone>/cli/echan.js"` with forward slashes; the repo

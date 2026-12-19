@@ -15,10 +15,13 @@ import { toSpeech } from './speech.js';
  * @typedef {{
  *   event?: string,
  *   harness?: string,
+ *   writerId?: string,
  *   session?: string | null,
  *   progressNote?: ProgressNote | null,
  *   raw?: {
  *     last_assistant_message?: unknown,
+ *     dsh_model?: unknown,
+ *     dsh_native?: boolean,
  *     transcript_path?: unknown,
  *     transcriptPath?: unknown,
  *     turn_id?: unknown,
@@ -42,7 +45,8 @@ function resolveAgyTranscript(file) {
 }
 
 /** @param {string} text */
-const textHash = (text) => crypto.createHash('sha256').update(text).digest('hex').slice(0, 12);
+export const textHash = (text) =>
+  crypto.createHash('sha256').update(text).digest('hex').slice(0, 12);
 
 /**
  * Read the last final assistant reply from an Antigravity (`agy`) transcript.
@@ -188,7 +192,7 @@ export function replyOf(input) {
   if (typeof raw.last_assistant_message === 'string') {
     return raw.last_assistant_message;
   }
-  if (input.harness === 'claude') {
+  if (input.harness === 'claude' || input.harness === 'dscc') {
     return lastReplyFromTranscript(raw.transcript_path);
   }
   if (input.harness === 'agy') {
@@ -229,7 +233,8 @@ export function progressOf(input) {
   if (input.harness === 'agy') {
     return lastProgressFromAgyTranscript(raw.transcriptPath ?? raw.transcript_path);
   }
-  if (input.harness === 'claude') return lastProgressFromClaudeTranscript(raw.transcript_path);
+  if (input.harness === 'claude' || input.harness === 'dscc')
+    return lastProgressFromClaudeTranscript(raw.transcript_path);
   if (input.harness === 'codex') {
     return lastProgressFromCodexTranscript(raw.transcript_path, raw.turn_id);
   }

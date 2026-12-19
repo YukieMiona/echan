@@ -8,10 +8,13 @@
  * (keyword rules, also the fallback for every failure). A tagger only selects
  * from `style.tags`, so a reply cannot make it emit anything else.
  */
+import { SUMMARY_MODELS } from '../shared/summary.js';
 import { spawn as spawnChild, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { runWriter } from './writer.js';
+import { runDsh } from './dsh.js';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const MAX_PROCESS_STDOUT = 1024 * 1024;
@@ -155,6 +158,7 @@ export function untrustedBlock(text) {
  * }} Style
  * @typedef {{
  *   style: Style | null,
+ *   spoken?: { writerId?:string|null, dsh?: import('./dsh.js').DshRoute, writer?: string },
  *   tagger?: {
  *     jev?: { url: string, model: string },
  *     agy?: { bin?: string, model?: string },
@@ -342,9 +346,10 @@ export function parseAgyStreamJson(raw) {
  *
  * @param {string} harness
  * @param {Style} style
+ * @param {string} [model]
  * @returns {[string, string[]]}
  */
-export function agentCommand(harness, style) {
+export function agentCommand(harness, style, model) {
   if (style.command?.length) return [style.command[0], style.command.slice(1)];
   if (harness === 'codex') {
     return [
@@ -352,7 +357,7 @@ export function agentCommand(harness, style) {
       [
         'exec',
         '-m',
-        'gpt-6-luna',
+        model && model !== 'luna' ? model : SUMMARY_MODELS.codex,
         '-c',
         'model_reasoning_effort="low"',
         '-c',
@@ -371,6 +376,7 @@ export function agentCommand(harness, style) {
       ],
     ];
   }
+  if (harness !== 'claude') throw new Error('Unknown headless agent');
   // An argument after --tools "" is read as the tool list, so the prompt goes on stdin.
   // User settings carry the login (e.g. Bedrock env); project settings, with the
   // workspace hooks, stay off, and the cwd is the temp folder.
@@ -379,7 +385,7 @@ export function agentCommand(harness, style) {
     [
       '-p',
       '--model',
-      'haiku',
+      model ?? SUMMARY_MODELS.claude,
       '--effort',
       'low',
       '--tools',
@@ -530,7 +536,7 @@ async function cleanAgyConversation(bin, conversationId, options) {
  */
 export async function runAgy(prompt, agyConfig, options) {
   const bin = agyConfig?.bin ?? 'agy';
-  const model = agyConfig?.model ?? 'gemini-4-hydrogen-low';
+  const model = agyConfig?.model ?? SUMMARY_MODELS.agy;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kyoten-voice-agy-'));
   const settingsFile = path.join(dir, 'settings.json');
   const childEnv = {
@@ -626,6 +632,15 @@ export async function pickTags(requests, config, deps) {
   }
   const key = chosen === 'jev' ? (deps.readKey ?? readJevKey)(env) : null;
   const tagger = resolveTagger(style, key);
+  // A missing Jev key must not opt a user into paid DSH or DSCC tag calls.
+  if (
+    tagger === 'rules' ||
+    (tagger === 'agent' &&
+      !style.command?.length &&
+      (deps.harness === 'dscc' || (deps.harness === 'dsh' && chosen === 'jev')))
+  ) {
+    return { tags: rules(), tagger: 'rules' };
+  }
   const timeoutMs = style.timeoutMs ?? 10000;
   /** @param {(string | null | undefined)[]} picks */
   const merge = (picks) =>
@@ -703,35 +718,12 @@ export async function pickTags(requests, config, deps) {
         tagger,
       };
     }
-    if (
-      tagger === 'agy' ||
-      (tagger === 'agent' && deps.harness === 'agy' && !style.command?.length)
-    ) {
-      const result = await runAgy(promptFor(requests, style), config.tagger?.agy, {
-        env,
-        timeoutMs,
-        run: deps.run,
-      });
-      if (result.code !== 0) {
-        throw new Error(`${config.tagger?.agy?.bin ?? 'agy'} exit ${result.code}`);
-      }
-      return {
-        tags: merge(parseAgentAnswer(result.stdout, requests.length, style.tags)),
-        tagger,
-      };
-    }
-    const [cmd, args] = agentCommand(deps.harness, style);
-    const result = await (deps.run ?? runProcess)(cmd, args, {
-      input: promptFor(requests, style),
-      env: { ...env, KYOTEN_VOICE_TAGGER: '1', KYOTEN_MEMORY_EXTRACT: '1' },
-      cwd: os.tmpdir(),
-      timeoutMs,
-    });
-    if (result.code !== 0) throw new Error(`${cmd} exit ${result.code}`);
-    return {
-      tags: merge(parseAgentAnswer(result.stdout, requests.length, style.tags)),
-      tagger,
-    };
+    const prompt = promptFor(requests, style);
+    const output =
+      config.spoken?.writerId !== undefined
+        ? await runWriter(config.spoken.writerId, 'tags', prompt, timeoutMs)
+        : await tagAgent(prompt, config, style, { harness: deps.harness, env, run: deps.run });
+    return { tags: merge(parseAgentAnswer(output, requests.length, style.tags)), tagger };
   } catch (error) {
     return {
       tags: rules(),
@@ -739,4 +731,38 @@ export async function pickTags(requests, config, deps) {
       error: error instanceof Error ? error.message : String(error),
     };
   }
+}
+
+/** @param {string} prompt @param {Config} config @param {Style} style
+ * @param {{harness:string,env:NodeJS.ProcessEnv,run?:Run}} deps */
+export async function tagAgent(prompt, config, style, deps) {
+  const { env } = deps;
+  const timeoutMs = style.timeoutMs ?? 10000;
+  if (style.tagger === 'agy' || (deps.harness === 'agy' && !style.command?.length)) {
+    const result = await runAgy(prompt, config.tagger?.agy, {
+      env,
+      timeoutMs,
+      run: deps.run,
+    });
+    if (result.code !== 0) {
+      throw new Error(`${config.tagger?.agy?.bin ?? 'agy'} exit ${result.code}`);
+    }
+    return result.stdout;
+  }
+  if (deps.harness === 'dsh' && !style.command?.length) {
+    return runDsh(prompt, config.spoken?.dsh, undefined, undefined, {
+      env,
+      timeoutMs,
+      run: deps.run ?? runProcess,
+    });
+  }
+  const [cmd, args] = agentCommand(deps.harness, style);
+  const result = await (deps.run ?? runProcess)(cmd, args, {
+    input: prompt,
+    env: { ...env, KYOTEN_VOICE_TAGGER: '1', KYOTEN_MEMORY_EXTRACT: '1' },
+    cwd: os.tmpdir(),
+    timeoutMs,
+  });
+  if (result.code !== 0) throw new Error(`${cmd} exit ${result.code}`);
+  return result.stdout;
 }

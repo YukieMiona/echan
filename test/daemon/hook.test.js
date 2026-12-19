@@ -11,8 +11,12 @@ import {
 import http from 'node:http';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { pathToFileURL } from 'node:url';
+import { parse } from 'yaml';
+import { install } from '../../install/index.js';
 import * as hook from '../../hooks/echan/hook.js';
 import { daemonSocketPath, dataDir, ensureAuthToken } from '../../src/shared/paths.js';
+import { releaseWriter } from '../../src/voice/writer.js';
 import { fresh } from '../support.js';
 
 /** @param {unknown} value */
@@ -262,6 +266,38 @@ describe('daemonEntry', () => {
 });
 
 describe('startDaemon', () => {
+  it('resolves a relative home before changing the helper working directory', () => {
+    const dir = fresh();
+    vi.stubEnv('ECHAN_HOME', path.relative(process.cwd(), dir));
+    vi.stubEnv('DSH_HOME', './profiles');
+    const spawn = /** @type {any} */ (
+      vi.fn(() => Object.assign(new EventEmitter(), { unref() {} }))
+    );
+    try {
+      hook.startDaemon('/clone/src/daemon/main.js', {}, dir, spawn);
+      const options = spawn.mock.calls[0][2];
+      expect(options.env?.ECHAN_HOME === dir).toBe(true);
+      expect(options.env?.DSH_HOME === path.resolve('profiles')).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it('rejects oversized UTF-8 replies before leaving a private event file', async () => {
+    const dir = fresh();
+    writeFileSync(path.join(dir, 'config.json'), '{"voice":true}');
+    const spawn = /** @type {any} */ (
+      vi.fn(() => Object.assign(new EventEmitter(), { unref() {} }))
+    );
+    const status = await hook.main({
+      argv: ['--event', 'stop'],
+      env: { ECHAN_HOME: dir },
+      stdin: input({ last_assistant_message: 'あ'.repeat(750000) }),
+      spawn,
+    });
+    expect(readdirSync(dir).filter((f) => f.startsWith('event-'))).toEqual([]);
+    expect(spawn).not.toHaveBeenCalled();
+    expect(status).toBe('failed');
+  });
   it('leaves a private event file and starts the daemon detached', () => {
     const dir = path.join(fresh(), 'data');
     const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
@@ -283,6 +319,59 @@ describe('startDaemon', () => {
   });
 });
 
+it('delivers native DSH turns over the private socket, skipping writers and disabled output', async () => {
+  const dir = fresh();
+  const [result] = install({
+    clone: path.resolve('.'),
+    project: dir,
+    env: { DSH_HOME: dir },
+    scope: 'global',
+    harnesses: ['dsh'],
+  });
+  expect(result.changed).toBe(true);
+  const overlay = parse(readFileSync(path.join(dir, 'cordis.patch.yml'), 'utf8'));
+  const { apply: applyDsh } = await import(pathToFileURL(overlay[0].insert[0].name).href);
+  const daemon = await fakeDaemon(dir);
+  const ctx = { get: () => ({ name: 'headless' }), on: vi.fn() };
+  try {
+    vi.stubEnv('ECHAN_HOME', dir);
+    vi.stubEnv('KYOTEN_VOICE_TAGGER', '1');
+    applyDsh(ctx);
+    expect(ctx.on).not.toHaveBeenCalled();
+    vi.stubEnv('KYOTEN_VOICE_TAGGER', '');
+    applyDsh(ctx);
+    const event = ctx.on.mock.calls[0][1];
+    const session = { header: { id: 's' } };
+    event(session, { type: 'tool/call', data: {} });
+    writeFileSync(path.join(dir, 'config.json'), '{"avatar":true}');
+    event(session, {
+      type: 'assistant/message',
+      data: {
+        turn: 2,
+        message: {
+          source: { provider: 'local', model: 'test' },
+          content: [{ type: 'text', text: 'hello' }],
+        },
+      },
+    });
+    event(session, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } });
+    await vi.waitFor(() => expect(daemon.events).toHaveLength(1));
+    expect(daemon.events[0]).toMatchObject({
+      harness: 'dsh',
+      event: 'stop',
+      writerId: expect.stringMatching(/^[a-f0-9]{10}$/),
+      payload: {
+        last_assistant_message: 'hello',
+        dsh_model: { profile: 'headless', provider: 'local', model: 'test' },
+      },
+    });
+  } finally {
+    await releaseWriter(/** @type {{writerId?:string}|undefined} */ (daemon.events[0])?.writerId);
+    vi.unstubAllEnvs();
+    await daemon.close();
+  }
+});
+
 describe('main', () => {
   const stopPayload = { hook_event_name: 'Stop', last_assistant_message: 'はい' };
 
@@ -297,9 +386,52 @@ describe('main', () => {
     expect(await hook.main({ argv: [], env, stdin: input('nope') })).toBe('skipped');
   });
 
-  it('posts to a running daemon', async () => {
+  it('only hands off the DSCC source marker, including rewritten progress', async () => {
     const dir = fresh();
-    writeFileSync(path.join(dir, 'config.json'), '{"avatar":true}');
+    const spawn = /** @type {any} */ (
+      vi.fn(() => Object.assign(new EventEmitter(), { unref() {} }))
+    );
+    writeFileSync(
+      path.join(dir, 'config.json'),
+      JSON.stringify({ voice: true, progress: true, tts: { jev: false } })
+    );
+    const env = {
+      ECHAN_HOME: dir,
+      // The fake daemon includes the Windows account in its named pipe.
+      USERNAME: process.env.USERNAME,
+      KYOTEN_AGENT: 'dscc',
+      ANTHROPIC_BASE_URL: 'https://example.invalid/anthropic',
+    };
+    const payload = {
+      event: 'post_tool',
+      harness: 'claude',
+      raw: { hook_event_name: 'PostToolUse' },
+    };
+    expect(await hook.main({ argv: [], env, stdin: input(payload), spawn })).toBe('started');
+    const file = spawn.mock.calls[0][1][2];
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({
+      harness: 'claude',
+      dscc: true,
+      payload,
+    });
+    const daemon = await fakeDaemon(dir);
+    // A direct invocation can use the same native alias accepted by the daemon.
+    const native = { hookEventName: 'Stop', last_assistant_message: 'テストだよ。' };
+    expect(await hook.main({ argv: [], env, stdin: input(native), spawn })).toBe('started');
+    expect(spawn).toHaveBeenCalledTimes(2);
+    const codex = { ...payload, harness: 'codex' };
+    expect(await hook.main({ argv: [], env, stdin: input(codex), spawn })).toBe('started');
+    expect(JSON.parse(readFileSync(spawn.mock.calls[2][1][2], 'utf8'))).toEqual({
+      harness: 'claude',
+      payload: codex,
+    });
+    expect(daemon.events).toEqual([]);
+    await daemon.close();
+  });
+
+  it('posts directly to a running daemon when style is disabled', async () => {
+    const dir = fresh();
+    writeFileSync(path.join(dir, 'config.json'), '{"avatar":true,"tts":{"style":null}}');
     const daemon = await fakeDaemon(dir);
     expect(
       await hook.main({

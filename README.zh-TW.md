@@ -104,6 +104,7 @@ Hook 會將每個事件交給輕量級背景處理程序（常駐程式 daemon�
 - 拖曳角色即可移動位置；將滑鼠移到她上方滾動滾輪可縮放大小（50–200%），視窗會固定以右下角為基準縮放。
 - 點擊她的頭可以摸頭，點擊其他部位會讓她害羞，連點兩下則會嚇她一跳。
 - 對她按右鍵，或點選系統匣／選單列圖示，可操作以下項目：開關語音、Model（切換角色模型）、Import（角色模型資料夾、預覽器 HTML、語音樣本）、Open models folder、切換「Voice model（語音模型）」與「Speaking voice（說話聲音）」（僅顯示已下載的模型，以及為目前模型建立的聲音）、顯示或隱藏、對話框、hook 反應、靜音、跟隨游標、服裝、大小、鎖定位置、一律點擊穿透、重設位置、結束。
+- 在角色上按右鍵或開啟系統匣選單，選擇 **Summary settings…**，即可為各個 CLI 分別設定對話框與語音朗讀使用的摘要模型。按一下 **Reset** 可將該列還原為預設值。按一下 **Save** 後，變更會從下一則回覆開始生效。
 - 透明區域的點擊會直接穿透至後方的視窗。
 - 位置、大小、服裝與各項開關設定會儲存於資料目錄中的 `state.json`。
 
@@ -138,13 +139,15 @@ node cli/echan.js uninstall --scope global
 | Claude Code | `~/.claude/settings.json`、`~/.claude/skills` | `.claude/settings.local.json`、`.claude/skills`               |
 | Codex       | `$CODEX_HOME/hooks.json`、`skills`            | `.codex/hooks.json`、`.agents/skills`（以 `/hooks` 設為信任） |
 | agy         | 尚未提供                                      | `.agents/hooks.json`、`.agents/skills`                        |
-| dsh         | 透過你的 Claude hooks 橋接器                  | 同左                                                          |
+| dsh         | `$DSH_HOME/cordis.patch.yml`                  | 使用[啟動時的覆寫設定](docs/voice.md)                         |
+
+如果 `$DSH_HOME`（預設為 `~/.dsh`）目錄已存在，在全域範圍執行 `install` 或 `uninstall` 時，系統會自動將 DSH 納入處理範圍。在專案範圍執行時，系統會略過 DSH。若要在首次啟動 DSH 前註冊原生外掛，或只為 DSH 安裝外掛，請執行 `node cli/echan.js install --harness dsh --scope global`。重新啟動 DSH 後，所有設定檔都會載入此外掛。無須使用 Claude hooks 或自行建置客製版 DSH。若要移除外掛，請執行 `node cli/echan.js uninstall --harness dsh --scope global`。
 
 `install` 在修改任何檔案前都會先建立備份（`<file>.echan-backup-<time>`），遇到無效的 JSON 檔案會保持原樣不修改，而 `uninstall` 只會移除 echan 自己的設定項目與技能複本。
 
 安裝的 hook 會從 clone 執行 `hooks/echan/hook.js`，因此在 clone 中執行 `git pull` 與 `pnpm install` 即可更新。技能是複本，其中的指令範例會改寫為 `node "<clone>/cli/echan.js"`；若要更新請再次執行 `install`。
 
-在 [kyoten](https://github.com/shino369/kyoten) 工作區（含有 `.kyoten/` 資料夾的目錄）中，請改以 kyoten 外掛的方式加入 echan（見下節）：`install` 會先顯示警告，僅在確認或加上 `--yes` 時才會安裝於該處。
+在 [kyoten](https://github.com/shino369/kyoten) 工作區（含有 `.kyoten/` 資料夾的目錄）中，請改以 kyoten 外掛的方式加入 echan（見下節）。安裝 shell hook 時，`install` 會先顯示警告，僅在確認或加上 `--yes` 時才會安裝於該處。
 
 桌面角色開啟時，每次提示詞也會附帶提醒代理程式可讓她執行的動作：以單行方式列出目前作用中動作組（優先採用模型專屬的 `motions.json`，否則使用儲存庫預設值）的動作提示名稱與狀態選項、`cue`、`state`、`text` 與 `params` 指令，以及用來查詢這些項目的 `cues` 與 `rig` 指令（在 Claude Code 與 Codex 中為 `UserPromptSubmit`，在 agy 中為每回合首次的 `PreInvocation`）。
 
@@ -157,7 +160,9 @@ pnpm plugin run echan fetch                 # the E-chan model (verified against
 pnpm plugin run echan voice on              # and/or avatar on
 ```
 
-kyoten 會自行將 hook 串接至其管理的各個 CLI，因此在此路徑下 `install` 會拒絕執行。提示詞提醒會透過 kyoten 的 `prompt` 外掛事件傳遞，並指示代理程式使用 `pnpm plugin run echan <command>`；若 kyoten 版本過舊而尚未支援該事件，將會拒絕載入 `hook.json`，請先更新 kyoten。
+如果使用官方版 DSH，請執行 `pnpm plugin run echan install --harness dsh --scope global`，然後重新啟動 DSH。其他 CLI 的 hook 已由 kyoten 管理，因此透過 kyoten 執行 `install` 時，系統會拒絕安裝這些 hook。提示詞提醒會透過 kyoten 的 `prompt` 外掛事件傳遞，並指示代理程式使用 `pnpm plugin run echan <command>`；若 kyoten 版本過舊而尚未支援該事件，將會拒絕載入 `hook.json`，請先更新 kyoten。
+
+kyoten 會原樣轉送 DSH 橋接程式提供的欄位。若要使用目前工作階段中選取的模型產生摘要，請安裝上述原生外掛。如果舊版橋接程式傳送回覆文字時未附上 `dsh_model`，也可以在 **Summary settings… → DSH → DSH profile** 指定現有的設定檔（例如 `web`）。此時會使用該設定檔儲存的預設模型。若兩者皆未設定，E-chan 會使用回覆開頭的幾句話。
 
 此 hook 採靜默且失敗開放（fail-open）設計，約在 60 ms 內就會返回。技能則會教導代理程式如何透過 `pnpm plugin run echan <command>` 執行桌面角色指令。
 

@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+export const MAX_EVENT_BYTES = 2 * 1024 * 1024;
 export const MAX_INPUT = 8 * 1024 * 1024;
 const HARNESSES = ['claude', 'codex', 'dsh', 'agy'];
 const EVENTS = ['stop', 'post_tool', 'pre_tool'];
@@ -97,11 +98,27 @@ const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v)
 export function switches(dir) {
   try {
     const data = JSON.parse(readFileSync(path.join(dir, 'config.json'), 'utf8'));
-    if (isObject(data)) return { voice: data.voice === true, avatar: data.avatar === true };
+    if (isObject(data))
+      return {
+        voice: data.voice === true,
+        avatar: data.avatar === true,
+        ...(data.progress === true && data.voice === true && { voiceProgress: true }),
+        ...(data.tts?.style === null || (!data.voice && data.bubble === false)
+          ? { noWriter: true }
+          : {}),
+      };
   } catch {
     // missing or not JSON: both off
   }
   return { voice: false, avatar: false };
+}
+
+/** @param {NodeJS.ProcessEnv} env */
+export function deepSeekShell(env) {
+  return (
+    env.KYOTEN_AGENT === 'dscc' ||
+    /^https:\/\/api\.deepseek\.com(?::443)?(?:\/|$)/i.test(env.ANTHROPIC_BASE_URL ?? '')
+  );
 }
 
 /** @param {Record<string, any>} object @param {string[]} keys @param {number} max */
@@ -375,18 +392,26 @@ export function promptContext(harness, payload, hookDir, dir, env) {
  * @param {string} entry @param {unknown} body @param {string} dir
  * @param {typeof nodeSpawn} [spawn]
  */
-export function startDaemon(entry, body, dir, spawn = nodeSpawn) {
+export function startDaemon(entry, body, dir, spawn = nodeSpawn, acknowledge = false) {
+  const data = JSON.stringify(body);
+  if (Buffer.byteLength(data) > MAX_EVENT_BYTES) return null;
+  const env = { ...process.env };
+  // The helper starts in the data folder and runs CLI calls from a temporary directory.
+  if (env.ECHAN_HOME) env.ECHAN_HOME = dir;
+  if (env.DSH_HOME) env.DSH_HOME = path.resolve(env.DSH_HOME);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = path.join(dir, `event-${randomUUID()}.json`);
-  writeFileSync(file, JSON.stringify(body), { mode: 0o600 });
+  writeFileSync(file, data, { mode: 0o600 });
   const child = spawn(process.execPath, [entry, '--event', file], {
     cwd: dir,
+    env,
     detached: true,
-    stdio: 'ignore',
+    stdio: acknowledge ? ['ignore', 'ignore', 'ignore', 'ipc'] : 'ignore',
     windowsHide: true,
   });
   child.on('error', () => {});
   child.unref();
+  return child;
 }
 
 /** The payload JSON, or null when it is missing, too large, or not JSON. @param {AsyncIterable<Buffer | string>} stdin */
@@ -448,6 +473,52 @@ export async function main({
   }
   const body = envelope(payload, argv);
   if (!body) return 'skipped';
+  return deliver(body, { dir, env, hookDir, timeoutMs, spawn, on });
+}
+
+/**
+ * Shared transport for shell hooks and the native DSH observer.
+ * @param {{harness?:string,event?:string,payload:Record<string,any>}} body
+ * @param {{dir:string,env:NodeJS.ProcessEnv,on:ReturnType<typeof switches>,hookDir?:string,timeoutMs?:number,spawn?:typeof nodeSpawn}} io
+ * @returns {Promise<'ok'|'down'|'failed'|'started'>}
+ */
+export async function deliver(
+  body,
+  { dir, env, on, hookDir = path.dirname(fileURLToPath(import.meta.url)), timeoutMs = 800, spawn }
+) {
+  const { payload } = body;
+  const dispatched = isObject(payload.raw) && typeof payload.event === 'string';
+  const source = dispatched ? payload.harness : body.harness;
+  const event = dispatched
+    ? payload.event
+    : (body.event ?? payload.hook_event_name ?? payload.hookEventName);
+  if (source === 'claude' && deepSeekShell(env)) Object.assign(body, { dscc: true });
+  const progress = ['post_tool', 'PostToolUse', 'PostInvocation'].includes(event);
+  const stop =
+    ['stop', 'Stop'].includes(event) ||
+    (source === 'agy' && !progress && !['pre_tool', 'PreInvocation', 'PreToolUse'].includes(event));
+  // A detached helper keeps this event's PATH even when playback is already running.
+  if (!on.noWriter && (stop || (progress && on.voiceProgress))) {
+    const entry = daemonEntry(hookDir, dir);
+    if (entry) {
+      const child = startDaemon(entry, body, dir, spawn, progress);
+      if (!child) return 'failed';
+      // Codex can append another item as soon as the hook returns. Wait for
+      // the daemon to capture progress, never for generation or playback.
+      if (child.connected)
+        await new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            if (child.connected) child.disconnect();
+            resolve(undefined);
+          }, timeoutMs);
+          child.once('disconnect', () => {
+            clearTimeout(timer);
+            resolve(undefined);
+          });
+        });
+      return 'started';
+    }
+  }
   const token = readAuthToken(dir);
   // On Windows, never post unredacted events to a predictable unauthenticated pipe before auth.token exists.
   const sent =
@@ -457,8 +528,7 @@ export async function main({
   if (sent !== 'down') return sent;
   const entry = daemonEntry(hookDir, dir);
   if (!entry) return 'down';
-  startDaemon(entry, body, dir, spawn);
-  return 'started';
+  return startDaemon(entry, body, dir, spawn) ? 'started' : 'failed';
 }
 
 /* c8 ignore start -- process entry point */

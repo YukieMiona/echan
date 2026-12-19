@@ -1,18 +1,24 @@
 // The echan daemon: takes hook events, decides by the switches, and speaks replies one at a time.
 // The voice rules (dedupe, cooldown, engine check, reply shaping) are kyoten-voice's, unchanged.
 import http from 'node:http';
+import { MAX_EVENT_BYTES } from '../../hooks/echan/hook.js';
 import { listenPrivate } from '../shared/listen.js';
 import { validAuthToken } from '../shared/paths.js';
 import { redactSecrets } from '../agents/redact.js';
-import { handleStop, progressOf, replyOf, selectProgress } from '../voice/hook.js';
+import { handleStop, progressOf, replyOf, selectProgress, textHash } from '../voice/hook.js';
+import { releaseWriter } from '../voice/writer.js';
+import { dshRoute } from '../voice/dsh.js';
 import { bubbleLines, showLines, toolHook } from './avatar.js';
 import { toHookInput } from './events.js';
 import { createRunner } from './runner.js';
 
 export const IDLE_MS = 30 * 60 * 1000;
-export const MAX_EVENT_BYTES = 2 * 1024 * 1024;
+export { MAX_EVENT_BYTES };
 export const MAX_QUEUE = 64;
 const MAX_PROGRESS_SESSIONS = 64;
+const DSH_ROUTE_WAIT_MS = 250;
+/** @typedef {import('./events.js').DaemonEvent} DaemonEvent */
+/** @typedef {{session:string,hash:string,native:boolean,at:number,replace?:(event:DaemonEvent)=>void}} DshStop */
 /** After a failed engine start, events wait this long before the daemon tries again. */
 export const ENGINE_RETRY_MS = 60 * 1000;
 
@@ -43,6 +49,12 @@ export function createDaemon(deps) {
   let idleTimer;
   /** @type {Map<string, string>} */
   const lastNoteBySession = new Map();
+  // The fork's Stop hook fires just before native turn/end. Match only opposite
+  // sources and consume each pair, so repeated replies in one source still play.
+  /** @type {Set<()=>void>} */
+  const waiting = new Set();
+  /** @type {DshStop[]} */
+  const dshStops = [];
   /** @type {number | undefined} */
   let lastProgressAt;
   /** @type {Promise<void>} */
@@ -109,6 +121,62 @@ export function createDaemon(deps) {
     idleTimer.unref?.();
   }
 
+  /**
+   * A bridge can finish just before Cordis reports the generating model. Hold
+   * its queue position briefly. The route and the writer belong to the same
+   * event, so a match must replace the whole event, not just its metadata.
+   * @param {DshStop} entry @param {DaemonEvent} bridge
+   * @returns {Promise<DaemonEvent|null>}
+   */
+  function waitForRoute(entry, bridge) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => finish(bridge), DSH_ROUTE_WAIT_MS);
+      const cancel = () => finish(null);
+      /** @param {DaemonEvent|null} selected */
+      function finish(selected) {
+        clearTimeout(timer);
+        waiting.delete(cancel);
+        delete entry.replace;
+        if (selected !== bridge) void releaseWriter(bridge.writerId);
+        resolve(selected);
+      }
+      entry.replace = finish;
+      waiting.add(cancel);
+    });
+  }
+
+  /** @param {DaemonEvent} input @param {boolean} full */
+  function selectEvent(input, full) {
+    if (input.harness !== 'dsh' || input.event !== 'stop' || !input.session) return input;
+    const reply = replyOf(input);
+    if (!reply) return input;
+    const hash = textHash(reply);
+    const native = input.raw?.dsh_native === true;
+    const routed = dshRoute(input.raw?.dsh_model);
+    const at = now();
+    // Pair in arrival order. Two turns in the same session may finish before
+    // either native copy arrives, even when their visible text is identical.
+    const match = dshStops.findIndex(
+      (prior) =>
+        prior.session === input.session &&
+        prior.native !== native &&
+        prior.hash === hash &&
+        at - prior.at < 10000
+    );
+    if (match >= 0) {
+      const [prior] = dshStops.splice(match, 1);
+      if (prior.replace && routed) prior.replace(input);
+      else void releaseWriter(input.writerId);
+      return null;
+    }
+    // Only an accepted event may reserve a match or start a timer.
+    if (full) return input;
+    const entry = { session: input.session, hash, native, at };
+    dshStops.push(entry);
+    if (dshStops.length > MAX_QUEUE) dshStops.shift();
+    return !native && !routed ? waitForRoute(entry, input) : input;
+  }
+
   /** @param {import('./events.js').DaemonEvent} input */
   async function handle(input) {
     const switches = deps.loadSwitches();
@@ -124,8 +192,23 @@ export function createDaemon(deps) {
         : Boolean(config.progress?.enabled);
     const effectiveConfig = {
       ...config,
+      spoken: {
+        ...config.spoken,
+        // Null disables CLI calls for old or incomplete hook deliveries.
+        // Undefined is reserved for the process that owns the CLI environment.
+        writerId: input.writerId ?? null,
+        dsh: input.harness === 'dsh' ? dshRoute(input.raw?.dsh_model) : undefined,
+      },
       progress: { ...config.progress, enabled: progressOn },
     };
+
+    // Transfer the writer to playback. Skipped events release it in the queue.
+    /** @param {Task} task */
+    function start(task) {
+      const id = input.writerId;
+      input.writerId = undefined;
+      void runner.start(task).finally(() => releaseWriter(id));
+    }
 
     if (input.event === 'post_tool') {
       const session = `${input.harness}:${input.session ?? ''}`;
@@ -155,7 +238,7 @@ export function createDaemon(deps) {
       if (switches.voice) {
         if (await upOrStart(effectiveConfig.port)) {
           writeState({ lastId: picked.key, lastAt: picked.now });
-          void runner.start({
+          start({
             kind: 'speak',
             job: {
               requests: picked.requests,
@@ -175,7 +258,7 @@ export function createDaemon(deps) {
       }
       if (!toApp || !bubbleOn) return;
       writeState({ lastId: picked.key, lastAt: picked.now });
-      void runner.start({
+      start({
         kind: 'bubble',
         reply: picked.redacted,
         clean: picked.clean,
@@ -191,7 +274,7 @@ export function createDaemon(deps) {
     if (switches.voice) {
       const result = await handleStop(input, effectiveConfig, {
         up: upOrStart,
-        start: (job) => void runner.start({ kind: 'speak', job, config: effectiveConfig, toApp }),
+        start: (job) => start({ kind: 'speak', job, config: effectiveConfig, toApp }),
       });
       log(`${input.harness} ${input.event}: ${result.spoken ? 'speaking' : result.reason}`);
       if (result.spoken) return;
@@ -202,7 +285,7 @@ export function createDaemon(deps) {
     const reply = replyOf(input);
     if (!reply) return;
     const redacted = redactSecrets(reply);
-    void runner.start({
+    start({
       kind: 'bubble',
       reply: redacted,
       clean: redacted === reply,
@@ -221,7 +304,11 @@ export function createDaemon(deps) {
     event(body) {
       const input = toHookInput(body);
       if (!input) return { ok: false, error: 'not a hook event' };
-      if (queued >= MAX_QUEUE) return { ok: false, error: 'daemon queue full' };
+      // A matching native reply takes the bridge's existing place in the queue.
+      const full = queued >= MAX_QUEUE;
+      const selected = selectEvent(input, full);
+      if (!selected) return { ok: true };
+      if (full) return { ok: false, error: 'daemon queue full' };
       // Codex can append a final reply or start another turn as soon as this event is acknowledged.
       if (input.harness === 'codex' && input.event === 'post_tool') {
         input.progressNote = progressOf(input);
@@ -229,7 +316,15 @@ export function createDaemon(deps) {
       armIdle();
       queued++;
       queue = queue
-        .then(() => handle(input))
+        .then(async () => {
+          const event = await selected;
+          if (!event) return;
+          try {
+            await handle(event);
+          } finally {
+            void releaseWriter(event.writerId);
+          }
+        })
         .catch((error) => log(`event: ${error instanceof Error ? error.message : error}`))
         .finally(() => {
           queued--;
@@ -239,6 +334,7 @@ export function createDaemon(deps) {
     /** Waits until every queued event is handled (tests and shutdown). */
     settled: () => queue,
     stop() {
+      for (const cancel of waiting) cancel();
       runner.cancel();
       return { ok: true };
     },
@@ -247,6 +343,7 @@ export function createDaemon(deps) {
     },
     close() {
       clearTimeout(idleTimer);
+      for (const cancel of waiting) cancel();
       runner.cancel();
     },
   };

@@ -8,6 +8,8 @@ import {
   MAX_QUEUE,
   startDaemonServer,
 } from '../../src/daemon/daemon.js';
+import { spokenParts } from '../../src/voice/spoken.js';
+import { pickTags } from '../../src/voice/tag.js';
 import { loadConfig } from '../../src/voice/config.js';
 import { daemonSocketPath } from '../../src/shared/paths.js';
 import { request } from '../../src/shared/client.js';
@@ -86,6 +88,186 @@ describe('createDaemon', () => {
   const open = [];
   afterEach(() => open.splice(0).forEach((d) => d.close()));
 
+  it('never runs an agent in the playback account for a hook without a writer', async () => {
+    const { daemon, deps } = setup();
+    open.push(daemon);
+    daemon.event(stop('動作確認だよ。'));
+    await flush(daemon);
+    const effective = deps.speak.mock.calls[0][1];
+    const run = vi.fn(async () => ({ code: 0, stdout: '別のアカウントだよ。' }));
+    const options = { harness: 'claude', run };
+    const [part] = await Promise.all(spokenParts('原文だよ。', effective, options));
+    await pickTags(
+      ['原文だよ。', '続きだよ。'],
+      { ...effective, style: { ...effective.style, tagger: 'agent' } },
+      options
+    );
+    expect(run).not.toHaveBeenCalled();
+    expect(part.requests).toEqual(['原文だよ。']);
+  });
+
+  it.each([true, false])(
+    'pairs native and fork DSH replies once (native first %s)',
+    async (nativeFirst) => {
+      const { daemon, spoken } = setup();
+      open.push(daemon);
+      const reply = 'できたよ。';
+      const bridge = {
+        ...stop(reply).payload,
+        transcript_path: '',
+        dsh_model: { profile: 'web', provider: 'local', model: 'qwen' },
+      };
+      const native = { harness: 'dsh', payload: { ...bridge, dsh_native: true } };
+      const legacy = { harness: 'claude', payload: bridge };
+      for (const body of nativeFirst ? [native, legacy] : [legacy, native]) daemon.event(body);
+      await flush(daemon);
+      expect(spoken).toEqual([reply]);
+      daemon.event(native);
+      daemon.event(native);
+      await flush(daemon);
+      expect(spoken).toEqual([reply, reply, reply]);
+    }
+  );
+
+  it.each([true, false])(
+    'uses the native DSH route and writer when a kyoten bridge lacks a route (native first %s)',
+    async (nativeFirst) => {
+      vi.useFakeTimers();
+      vi.stubEnv('ECHAN_HOME', fresh('ec-'));
+      try {
+        const { daemon, deps } = setup();
+        open.push(daemon);
+        const raw = { ...stop('要約する返事だよ。').payload, transcript_path: '' };
+        const bridge = {
+          writerId: 'aaaaaa0000',
+          payload: { event: 'stop', harness: 'dsh', session: 's', raw },
+        };
+        const route = { profile: 'web', provider: 'splash', model: 'qwen' };
+        const native = {
+          writerId: 'bbbbbb0000',
+          harness: 'dsh',
+          payload: { ...raw, dsh_native: true, dsh_model: route },
+        };
+        daemon.event(nativeFirst ? native : bridge);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(deps.speak).toHaveBeenCalledTimes(nativeFirst ? 1 : 0);
+        daemon.event(nativeFirst ? bridge : native);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(deps.speak).toHaveBeenCalledOnce();
+        expect(deps.speak.mock.calls[0][1].spoken).toMatchObject({
+          dsh: route,
+          writerId: native.writerId,
+        });
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(deps.speak).toHaveBeenCalledOnce();
+      } finally {
+        vi.unstubAllEnvs();
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  it.each(['次の返事だよ。', '最初の返事だよ。'])(
+    'pairs both bridge replies when the second reply arrives before native delivery: %s',
+    async (second) => {
+      const { daemon, spoken, deps } = setup();
+      open.push(daemon);
+      const replies = ['最初の返事だよ。', second];
+      for (const text of replies) daemon.event({ harness: 'dsh', payload: stop(text).payload });
+      for (const [i, text] of replies.entries()) {
+        daemon.event({
+          harness: 'dsh',
+          payload: {
+            ...stop(text).payload,
+            dsh_native: true,
+            dsh_model: { profile: 'web', provider: 'local', model: 'qwen-' + i },
+          },
+        });
+      }
+      await flush(daemon);
+      expect(spoken).toEqual(replies);
+      expect(deps.speak.mock.calls[0][1].spoken.dsh?.model).toBe('qwen-0');
+      expect(deps.speak.mock.calls[1][1].spoken.dsh?.model).toBe('qwen-1');
+    }
+  );
+
+  it('uses a routed replacement in the last queue slot and rejects unrelated replies', async () => {
+    const { daemon, deps } = setup();
+    open.push(daemon);
+    for (let i = 1; i < MAX_QUEUE; i++) {
+      daemon.event({ harness: 'claude', payload: { hook_event_name: 'PreToolUse' } });
+    }
+    const payload = stop('最後の返事だよ。').payload;
+    const route = { profile: 'web', provider: 'local', model: 'qwen' };
+    expect(daemon.event({ harness: 'dsh', payload })).toEqual({ ok: true });
+    expect(
+      daemon.event({ harness: 'dsh', payload: stop('新しい返事だよ。').payload })
+    ).toMatchObject({ ok: false });
+    expect(
+      daemon.event({ harness: 'dsh', payload: { ...payload, dsh_native: true, dsh_model: route } })
+    ).toEqual({ ok: true });
+    await flush(daemon);
+    expect(deps.speak).toHaveBeenCalledOnce();
+    expect(deps.speak.mock.calls[0][1].spoken.dsh).toEqual(route);
+  });
+
+  it('plays a legacy DSH stop alone after a bounded wait and suppresses a late native copy', async () => {
+    vi.useFakeTimers();
+    try {
+      const { daemon, spoken } = setup();
+      open.push(daemon);
+      const payload = stop('昔の返事だよ。').payload;
+      daemon.event({ harness: 'dsh', payload });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(spoken).toEqual(['昔の返事だよ。']);
+      daemon.event({
+        harness: 'dsh',
+        payload: {
+          ...payload,
+          dsh_native: true,
+          dsh_model: { profile: 'web', provider: 'local', model: 'qwen' },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(spoken).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not play a waiting legacy DSH stop after cancellation', async () => {
+    const { daemon, spoken } = setup();
+    open.push(daemon);
+    daemon.event({ harness: 'dsh', payload: stop('中止してね。').payload });
+    await new Promise((resolve) => setImmediate(resolve));
+    daemon.stop();
+    await flush(daemon);
+    expect(spoken).toEqual([]);
+  });
+
+  it('pairs simultaneous DSH stops even when the engine takes more than ten seconds to start', async () => {
+    let clock = 0;
+    const { daemon, spoken } = setup({
+      now: () => clock,
+      engineUp: async () => clock > 0,
+      startEngine: async () => {
+        clock += 11000;
+        return true;
+      },
+    });
+    open.push(daemon);
+    const payload = stop('同じ返事だよ。').payload;
+    daemon.event({ harness: 'dsh', payload });
+    daemon.event({ harness: 'dsh', payload: { ...payload, dsh_native: true } });
+    await flush(daemon);
+    expect(spoken).toEqual(['同じ返事だよ。']);
+    daemon.event({ harness: 'dsh', payload });
+    clock += 11000;
+    daemon.event({ harness: 'dsh', payload: { ...payload, dsh_native: true } });
+    await flush(daemon);
+    expect(spoken).toHaveLength(3);
+  });
+
   it('speaks a reply through the sink and drains it', async () => {
     const { daemon, deps, sinks, spoken } = setup();
     open.push(daemon);
@@ -132,7 +314,10 @@ describe('createDaemon', () => {
       { hook: 'post_tool_error' },
       { hook: 'stop' },
     ]);
-    expect(makeSink).toHaveBeenCalledWith(config, true);
+    expect(makeSink).toHaveBeenCalledWith(
+      { ...config, spoken: { ...config.spoken, writerId: null } },
+      true
+    );
     expect(deps.speak.mock.calls[0][2].onLine).toBeTypeOf('function');
     expect(deps.bubble).not.toHaveBeenCalled();
   });
@@ -147,7 +332,10 @@ describe('createDaemon', () => {
     open.push(daemon);
     daemon.event(stop('できたよ。'));
     await flush(daemon);
-    expect(makeSink).toHaveBeenCalledWith(config, false);
+    expect(makeSink).toHaveBeenCalledWith(
+      { ...config, spoken: { ...config.spoken, writerId: null } },
+      false
+    );
     expect(deps.app.send).not.toHaveBeenCalled();
   });
 

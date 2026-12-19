@@ -6,9 +6,12 @@
  * The writer's answer is untrusted: it only becomes speech, after `toSpeech`
  * and the tag allowlist.
  */
+import { SUMMARY_MODELS, validSummaryModel } from '../shared/summary.js';
 import os from 'node:os';
 import { redactSecrets } from '../agents/redact.js';
 import { toSpeech } from './speech.js';
+import { runWriter } from './writer.js';
+import { runDsh } from './dsh.js';
 import {
   agentCommand,
   assertLoopbackUrl,
@@ -22,7 +25,7 @@ import {
 /**
  * @typedef {import('./tag.js').Style} Style
  * @typedef {import('./tag.js').Run} Run
- * @typedef {{ writer: string, minChars: number, maxChars: number, chunkChars: number, inputChars: number, timeoutMs: number }} Spoken
+ * @typedef {{ writer: string, minChars: number, maxChars: number, chunkChars: number, inputChars: number, timeoutMs: number, byHarness?: typeof import('./config.js').DEFAULTS.spoken.byHarness, writerId?:string|null, dsh?: import('./dsh.js').DshRoute }} Spoken
  * @typedef {{
  *   speak: string,
  *   maxChars: number,
@@ -210,9 +213,9 @@ function firstSentences(text, max, hard, chunkChars) {
  * @param {string} prompt
  * @param {SpokenConfig} config
  * @param {Style} style
- * @param {{ harness: string, env?: NodeJS.ProcessEnv, run?: Run, fetch?: typeof fetch }} deps
+ * @param {{ harness: string, env?: NodeJS.ProcessEnv, dsccEnv?: NodeJS.ProcessEnv, run?: Run, fetch?: typeof fetch }} deps
  */
-async function write(prompt, config, style, deps) {
+export async function write(prompt, config, style, deps) {
   const timeoutMs = config.spoken.timeoutMs;
   if (config.spoken.writer === 'local') {
     const url = config.tagger?.local?.url ?? 'http://127.0.0.1:8198';
@@ -232,25 +235,57 @@ async function write(prompt, config, style, deps) {
     );
     return body?.choices?.[0]?.message?.content ?? '';
   }
+  if (config.spoken.writerId !== undefined)
+    return runWriter(config.spoken.writerId, 'summary', prompt, timeoutMs);
+  const override =
+    config.spoken.writer === 'agent' ? config.spoken.byHarness?.[deps.harness] : undefined;
+  const target = typeof override === 'string' ? { model: override } : override;
+  const harness = config.spoken.writer === 'agy' ? 'agy' : (target?.harness ?? deps.harness);
+  const model = target?.model;
+  const customCommand = !target && config.spoken.writer !== 'agy' && style.command?.length;
+  if (harness === 'dsh' && !customCommand) {
+    const fromDsh = deps.harness === 'dsh';
+    return runDsh(
+      prompt,
+      fromDsh ? config.spoken.dsh : undefined,
+      model,
+      target?.profile ?? (fromDsh ? undefined : 'headless'),
+      { env: deps.env ?? process.env, timeoutMs, run: deps.run ?? runProcess }
+    );
+  }
+  const dscc = harness === 'dscc' && !customCommand;
   if (
-    config.spoken.writer === 'agy' ||
-    (config.spoken.writer === 'agent' && deps.harness === 'agy' && !style.command?.length)
-  ) {
-    const result = await runAgy(prompt, config.tagger?.agy, {
-      env: deps.env ?? process.env,
-      timeoutMs,
-      run: deps.run,
-    });
+    dscc &&
+    (deps.harness !== 'dscc' || !/^https:\/\//i.test(deps.dsccEnv?.ANTHROPIC_BASE_URL ?? ''))
+  )
+    throw new Error('DSCC requires the originating DeepSeek shell');
+  if (model !== undefined && !validSummaryModel(harness, model)) {
+    throw new Error('Invalid summary model');
+  }
+  if (harness === 'agy' && !customCommand) {
+    const result = await runAgy(
+      prompt,
+      { ...config.tagger?.agy, ...(model ? { model } : {}) },
+      {
+        env: deps.env ?? process.env,
+        timeoutMs,
+        run: deps.run,
+      }
+    );
     if (result.code !== 0) {
       throw new Error(`${config.tagger?.agy?.bin ?? 'agy'} exit ${result.code}`);
     }
     return result.stdout;
   }
-  const [cmd, args] = agentCommand(deps.harness, style);
+  const [cmd, args] = agentCommand(
+    dscc ? 'claude' : harness,
+    target ? { ...style, command: undefined } : style,
+    dscc ? (model ?? SUMMARY_MODELS.dscc) : model
+  );
   const result = await (deps.run ?? runProcess)(cmd, args, {
     input: prompt,
     env: {
-      ...(deps.env ?? process.env),
+      ...(dscc ? deps.dsccEnv : (deps.env ?? process.env)),
       KYOTEN_VOICE_TAGGER: '1',
       KYOTEN_MEMORY_EXTRACT: '1',
     },
