@@ -12,6 +12,10 @@ import { approvalLine } from './approval.js';
 import { bubbleLines, showLines, toolHook } from './avatar.js';
 import { toHookInput } from './events.js';
 import { createRunner } from './runner.js';
+import { sayLine } from '../voice/say.js';
+
+/** @param {unknown} v @returns {v is Record<string, any>} */
+const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 export const IDLE_MS = 30 * 60 * 1000;
 export { MAX_EVENT_BYTES };
@@ -62,10 +66,13 @@ export function createDaemon(deps) {
   /** @type {Promise<void>} */
   let queue = Promise.resolve();
   let queued = 0;
+  // stop() must also invalidate lines queued before a runner exists.
+  let sayGeneration = 0;
   let queuedApprovals = 0;
   /** @type {(() => void) | undefined} */
   let interruptReply;
   const now = deps.now ?? Date.now;
+  const automatic = () => !deps.loadSwitches().control;
   let engineFailedAt = -Infinity;
   /** @type {Promise<boolean> | undefined} */
   let startingEngine;
@@ -123,24 +130,40 @@ export function createDaemon(deps) {
    */
 
   /**
-   * speakJob logs synthesis errors and returns normally. Only a PCM write means playback began.
+   * A partial synthesis can already have sent PCM. Drain the sink before reporting failure.
    * @param {Job} job @param {VoiceConfig} config @param {boolean} toApp @param {RunContext} ctx
    */
   async function play(job, config, toApp, ctx) {
     const sink = deps.makeSink(config, toApp);
     ctx.onCancel(() => sink.stop());
     let played = false;
-    await deps.speak(job, config, {
+    const result = await deps.speak(job, config, {
       play: (pcm, rate) => {
         if (pcm.length) played = true;
         sink.play(pcm, rate);
       },
-      onLine: sink.line,
-      isAlive: ctx.isAlive,
+      onLine: (input) => sink.line?.(input, job.cue),
+      isAlive: job.tags ? ctx.isAlive : () => ctx.isAlive() && automatic(),
       log,
     });
-    if (ctx.isAlive()) await sink.finish();
-    return played;
+    if (!ctx.isAlive()) return false;
+    try {
+      await sink.finish();
+    } catch (error) {
+      log(`playback: ${error instanceof Error ? error.message : error}`);
+      return false;
+    }
+    return ctx.isAlive() && played && result !== false;
+  }
+
+  /** @param {() => boolean} isAlive */
+  async function waitForAvatar(isAlive) {
+    const deadline = Date.now() + AVATAR_WAIT_MS;
+    while (isAlive() && Date.now() < deadline) {
+      if (await deps.app.ensure()) return true;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return false;
   }
 
   /** @param {Extract<Task, {kind:'approval'}>} task @param {RunContext} ctx */
@@ -148,22 +171,15 @@ export function createDaemon(deps) {
     // Wait inside the cancellable job so the event queue can still accept newer replies.
     let toApp = false;
     if (switches.avatar) {
-      const deadline = Date.now() + AVATAR_WAIT_MS;
-      while (ctx.isAlive() && Date.now() < deadline) {
-        if (await deps.app.ensure()) {
-          toApp = true;
-          break;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-      if (!ctx.isAlive()) return;
+      toApp = await waitForAvatar(ctx.isAlive);
+      if (!ctx.isAlive() || !automatic()) return;
       if (toApp) void deps.app.send({ hook: 'approval' });
     }
     const bubble = toApp && switches.bubble !== false;
     if (switches.voice && deps.loadSwitches().voice) {
       const config = { ...deps.loadVoiceConfig(), style: null };
       if (await upOrStart(config.port, !bubble)) {
-        if (!ctx.isAlive()) return;
+        if (!ctx.isAlive() || !automatic()) return;
         if (deps.loadSwitches().voice) {
           log(`${harness} approval: speaking`);
           if (await play({ requests: [line], harness }, config, toApp, ctx)) return;
@@ -174,7 +190,7 @@ export function createDaemon(deps) {
     }
     if (bubble && ctx.isAlive()) {
       const current = deps.loadSwitches();
-      if (!current.avatar || current.bubble === false) return;
+      if (current.control || !current.avatar || current.bubble === false) return;
       log(`${harness} approval: dialogue box`);
       await showLines([{ text: line, tag: null }], { send: deps.app.send, isAlive: ctx.isAlive });
     }
@@ -191,10 +207,13 @@ export function createDaemon(deps) {
           progress: task.progress,
           clean: task.clean === true,
         });
-        await showLines(lines, { send: deps.app.send, isAlive: ctx.isAlive });
+        await showLines(lines, {
+          send: deps.app.send,
+          isAlive: () => ctx.isAlive() && automatic(),
+        });
         return;
       }
-      await play(task.job, task.config, task.toApp, ctx);
+      return play(task.job, task.config, task.toApp, ctx);
     },
     log,
     onIdle: () => armIdle(),
@@ -267,6 +286,7 @@ export function createDaemon(deps) {
   /** @param {import('./events.js').DaemonEvent} input */
   async function handle(input) {
     const switches = deps.loadSwitches();
+    if (switches.control) return;
     if (input.event === 'approval') {
       if (!switches.voice && !switches.avatar) return;
       const harness = input.harness ?? 'claude';
@@ -279,6 +299,7 @@ export function createDaemon(deps) {
       return;
     }
     const toApp = switches.avatar ? await deps.app.ensure() : false;
+    if (switches.avatar && !automatic()) return;
     const hook = toApp ? toolHook(input) : null;
     if (hook) void deps.app.send({ hook });
     if (input.event === 'pre_tool' || queuedApprovals || (!switches.voice && !toApp)) return;
@@ -303,6 +324,7 @@ export function createDaemon(deps) {
     // Transfer the writer to playback. Skipped events release it in the queue.
     /** @param {Task} task */
     function start(task) {
+      if (!automatic()) return;
       const id = input.writerId;
       input.writerId = undefined;
       void runner.start(task).finally(() => releaseWriter(id));
@@ -335,7 +357,7 @@ export function createDaemon(deps) {
       }
       if (switches.voice) {
         const up = await replyEngine(effectiveConfig.port);
-        if (queuedApprovals) return;
+        if (queuedApprovals || !automatic()) return;
         if (up) {
           writeState({ lastId: picked.key, lastAt: picked.now });
           start({
@@ -405,6 +427,11 @@ export function createDaemon(deps) {
     event(body) {
       const input = toHookInput(body);
       if (!input) return { ok: false, error: 'not a hook event' };
+      if (!automatic()) {
+        log(`${input.harness} ${input.event}: control mode`);
+        void releaseWriter(input.writerId);
+        return { ok: true };
+      }
       // A matching native reply takes the bridge's existing place in the queue.
       const full = queued >= MAX_QUEUE;
       const selected = selectEvent(input, full);
@@ -437,9 +464,104 @@ export function createDaemon(deps) {
         });
       return { ok: true };
     },
+    /**
+     * Full-control speech: one line as written, with its leading voice tag, through the runner
+     * (no tagger, no summary). Needs `control` and `voice` on. Resolves when the line is accepted
+     * (or refused); `done` settles with whether the line finished.
+     * @param {unknown} body
+     * @returns {Promise<{ ok: true, done: Promise<{ spoken: boolean }> } | { ok: false, error: string, fix?: string }>}
+     */
+    say(body) {
+      if (!isObject(body) || typeof body.text !== 'string' || !body.text.trim()) {
+        return Promise.resolve({
+          ok: false,
+          error: 'say takes { text: "[囁き]…" }',
+          fix: 'echan say "[囁き]こんにちは"',
+        });
+      }
+      if (body.cue !== undefined && body.cue !== null && typeof body.cue !== 'string') {
+        return Promise.resolve({
+          ok: false,
+          error: 'cue must be a cue name or null',
+          fix: 'echan cues',
+        });
+      }
+      const switches = deps.loadSwitches();
+      if (!switches.control) {
+        return Promise.resolve({
+          ok: false,
+          error: 'control mode is off',
+          fix: 'echan control on',
+        });
+      }
+      if (!switches.voice) {
+        return Promise.resolve({ ok: false, error: 'voice is off', fix: 'echan voice on' });
+      }
+      /** @type {VoiceConfig} */
+      let config;
+      try {
+        config = deps.loadVoiceConfig();
+      } catch (error) {
+        return Promise.resolve({
+          ok: false,
+          error: `could not load the voice config: ${error instanceof Error ? error.message : error}`,
+          fix: 'check the "tts" settings in config.json, then: echan voice status',
+        });
+      }
+      if (queued >= MAX_QUEUE) return Promise.resolve({ ok: false, error: 'daemon queue full' });
+      const parsed = sayLine(body.text, config);
+      if (!parsed.ok) return Promise.resolve(parsed);
+      const cue = /** @type {string | null | undefined} */ (body.cue);
+      const job = {
+        requests: parsed.requests,
+        tags: parsed.requests.map(() => parsed.tag),
+        harness: 'say',
+        ...(cue !== undefined && { cue }),
+      };
+      const generation = sayGeneration;
+      const activeSwitches = () => {
+        if (generation !== sayGeneration) return null;
+        const current = deps.loadSwitches();
+        return current.control && current.voice ? current : null;
+      };
+      armIdle();
+      queued++;
+      return new Promise((resolve) => {
+        /** @param {{ ok: true, done: Promise<{ spoken: boolean }> } | { ok: false, error: string, fix?: string }} value */
+        const answer = (value) => resolve(value);
+        queue = queue
+          .then(async () => {
+            const cancelled = () => answer({ ok: false, error: 'say cancelled' });
+            if (!activeSwitches()) return cancelled();
+            const up = await upOrStart(config.port);
+            const enabled = activeSwitches();
+            if (!enabled) return cancelled();
+            if (!up) {
+              answer({ ok: false, error: 'engine down', fix: 'echan voice on' });
+              return;
+            }
+            const ready =
+              enabled.avatar && (await waitForAvatar(() => activeSwitches()?.avatar === true));
+            const current = activeSwitches();
+            if (!current) return cancelled();
+            const toApp = ready && current.avatar;
+            log('say: speaking');
+            const done = runner.start({ kind: 'speak', job, config, toApp });
+            answer({ ok: true, done: done.then((played) => ({ spoken: played === true })) });
+          })
+          .catch((error) => {
+            log(`say: ${error instanceof Error ? error.message : error}`);
+            answer({ ok: false, error: 'say failed' });
+          })
+          .finally(() => {
+            queued--;
+          });
+      });
+    },
     /** Waits until every queued event is handled (tests and shutdown). */
     settled: () => queue,
     stop() {
+      sayGeneration++;
       for (const cancel of waiting) cancel();
       runner.cancel();
       return { ok: true };
@@ -448,6 +570,7 @@ export function createDaemon(deps) {
       return { ok: true, pid: process.pid, speaking: runner.busy, switches: deps.loadSwitches() };
     },
     close() {
+      sayGeneration++;
       clearTimeout(idleTimer);
       for (const cancel of waiting) cancel();
       runner.cancel();
@@ -479,8 +602,8 @@ async function readJson(req) {
 }
 
 /**
- * HTTP over the daemon's private socket: POST /v1/event, GET /v1/status, POST /v1/stop (stop
- * speaking), POST /v1/exit.
+ * HTTP over the daemon's private socket: POST /v1/event, POST /v1/say (full-control speech),
+ * GET /v1/status, POST /v1/stop (stop speaking), POST /v1/exit.
  * @param {{ socketPath: string, daemon: ReturnType<typeof createDaemon>, onExit: () => void, token?: string }} options
  */
 export async function startDaemonServer({ socketPath, daemon, onExit, token }) {
@@ -496,6 +619,30 @@ export async function startDaemonServer({ socketPath, daemon, onExit, token }) {
         return sendJson(res, 400, { ok: false, error: 'invalid or too large' });
       const answer = daemon.event(body);
       return sendJson(res, answer.ok ? 200 : 400, answer);
+    }
+    if (route === 'POST /v1/say') {
+      const body = await readJson(req);
+      if (body === undefined)
+        return sendJson(res, 400, { ok: false, error: 'invalid or too large' });
+      let answer;
+      try {
+        answer = await daemon.say(body);
+      } catch (error) {
+        return sendJson(res, 500, {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      if (!answer.ok)
+        return sendJson(res, 400, {
+          ok: false,
+          error: answer.error,
+          ...(answer.fix !== undefined && { fix: answer.fix }),
+        });
+      if (isObject(body) && body.wait === true) {
+        return sendJson(res, 200, { ok: true, ...(await answer.done) });
+      }
+      return sendJson(res, 200, { ok: true });
     }
     req.resume();
     if (route === 'GET /v1/status') return sendJson(res, 200, daemon.status());

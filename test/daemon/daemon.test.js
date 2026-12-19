@@ -9,6 +9,8 @@ import {
   startDaemonServer,
 } from '../../src/daemon/daemon.js';
 import { spokenParts } from '../../src/voice/spoken.js';
+import { speakJob } from '../../src/voice/say.js';
+import { playerSink } from '../../src/daemon/sinks.js';
 import { pickTags } from '../../src/voice/tag.js';
 import { loadConfig } from '../../src/voice/config.js';
 import { daemonSocketPath } from '../../src/shared/paths.js';
@@ -301,6 +303,23 @@ describe('createDaemon', () => {
     expect(deps.speak).not.toHaveBeenCalled();
     expect(deps.app.ensure).not.toHaveBeenCalled();
     expect(deps.app.send).not.toHaveBeenCalled();
+  });
+
+  it('ignores every hook event in full control mode', async () => {
+    const { daemon, deps } = setup({
+      loadSwitches: () => ({ voice: true, avatar: true, control: true }),
+    });
+    open.push(daemon);
+    daemon.event(stop('おじさん、できたよ。'));
+    daemon.event(approval());
+    daemon.event({ harness: 'claude', payload: { hook_event_name: 'PreToolUse' } });
+    await flush(daemon);
+    expect(deps.speak).not.toHaveBeenCalled();
+    expect(deps.app.ensure).not.toHaveBeenCalled();
+    expect(deps.app.send).not.toHaveBeenCalled();
+    expect(deps.log).toHaveBeenCalledWith('claude stop: control mode');
+    expect(deps.log).toHaveBeenCalledWith('claude approval: control mode');
+    expect(deps.log).toHaveBeenCalledWith('claude pre_tool: control mode');
   });
 
   it('speaks a short approval line directly, with no writer', async () => {
@@ -975,6 +994,240 @@ describe('createDaemon', () => {
       vi.useRealTimers();
     }
   });
+
+  const manual = () => ({ voice: true, avatar: false, control: true });
+
+  it('drops hooks on both sides of a control switch during engine startup', async () => {
+    const flags = { ...manual(), control: false };
+    const ready = Promise.withResolvers();
+    const { daemon, spoken } = setup({
+      loadSwitches: () => ({ ...flags }),
+      engineUp: () => ready.promise,
+    });
+    open.push(daemon);
+    daemon.event(stop('自動返信。'));
+    await new Promise((r) => setImmediate(r));
+    flags.control = true;
+    ready.resolve(true);
+    await flush(daemon);
+    daemon.event(stop('制御中。'));
+    flags.control = false;
+    await flush(daemon);
+    expect(spoken).toEqual([]);
+  });
+
+  it.each(['empty', 'partial', 'complete'])('reports %s scripted synthesis', async (mode) => {
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 503 }));
+    try {
+      fetch.mockResolvedValueOnce(new Response(mode === 'empty' ? null : new Uint8Array(16)));
+      if (mode === 'complete') fetch.mockResolvedValueOnce(new Response(new Uint8Array(16)));
+      const { daemon } = setup({
+        loadSwitches: manual,
+        loadVoiceConfig: () => ({
+          ...config,
+          model: 'irodori-tts-v5',
+          engine: 'irodori',
+          verifyTakes: false,
+        }),
+        speak: speakJob,
+      });
+      open.push(daemon);
+      const answer = await daemon.say({ text: '　[優しく]One. Two.' });
+      expect(answer.ok && (await answer.done)).toEqual({ spoken: mode === 'complete' });
+      if (mode === 'complete') {
+        expect(
+          fetch.mock.calls.map(([, options]) => JSON.parse(String(options?.body)).input)
+        ).toEqual(['[gentle]One.', '[gentle]Two.']);
+      }
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it('reports no speech when the external player cannot start', async () => {
+    const { daemon } = setup({
+      loadSwitches: manual,
+      makeSink: () =>
+        playerSink({ leadMs: 0, player: [path.join(fresh(), 'missing')] }, { log: vi.fn() }),
+    });
+    open.push(daemon);
+    const answer = await daemon.say({ text: 'こんにちは。' });
+    expect(answer.ok && (await answer.done)).toEqual({ spoken: false });
+  });
+
+  it('waits for a starting avatar before choosing the audio destination', async () => {
+    const ensure = vi.fn(async () => true).mockResolvedValueOnce(false);
+    const makeSink = vi.fn(() => ({ play: vi.fn(), finish: async () => {}, stop: vi.fn() }));
+    const { daemon } = setup({
+      loadSwitches: () => ({ ...manual(), avatar: true }),
+      app: { ensure, send: vi.fn() },
+      makeSink,
+    });
+    open.push(daemon);
+    const answer = await daemon.say({ text: 'こんにちは。' });
+    expect(answer.ok && (await answer.done)).toEqual({ spoken: true });
+    expect(makeSink).toHaveBeenCalledWith(config, true);
+  });
+
+  it.each(['stop', 'close', 'control', 'voice'])(
+    'cancels pending say on %s during startup',
+    async (action) => {
+      const ready = Promise.withResolvers();
+      const flags = manual();
+      const { daemon, spoken } = setup({
+        loadSwitches: () => ({ ...flags }),
+        engineUp: () => ready.promise,
+      });
+      open.push(daemon);
+      const pending = daemon.say({ text: 'こんにちは。' });
+      await Promise.resolve();
+      if (action === 'stop') daemon.stop();
+      else if (action === 'close') daemon.close();
+      else if (action === 'control') flags.control = false;
+      else flags.voice = false;
+      ready.resolve(true);
+      expect(await pending).toMatchObject({ ok: false });
+      await flush(daemon);
+      expect(spoken).toEqual([]);
+    }
+  );
+
+  it('rejects say when the shared queue fills and accepts it again after draining', async () => {
+    const { daemon } = setup({ loadSwitches: manual });
+    open.push(daemon);
+    for (let i = 0; i < MAX_QUEUE; i++) void daemon.say({ text: 'こんにちは。' });
+    expect(await daemon.say({ text: 'こんにちは。' })).toEqual({
+      ok: false,
+      error: 'daemon queue full',
+    });
+    await daemon.settled();
+    expect(await daemon.say({ text: 'こんにちは。' })).toMatchObject({ ok: true });
+  });
+
+  it('say speaks an explicit line with its tag and cue, and settles done when playback ends', async () => {
+    /** @type {any[]} */
+    const lines = [];
+    const { daemon, deps } = setup({
+      loadSwitches: () => ({ voice: true, avatar: true, control: true }),
+      makeSink: () => ({
+        play: vi.fn(),
+        line: (input, cue) => lines.push([input, cue]),
+        finish: vi.fn(async () => {}),
+        stop: vi.fn(),
+      }),
+      speak: vi.fn(async (job, _config, { play, onLine, isAlive }) => {
+        for (let i = 0; i < job.requests.length; i++) {
+          onLine?.(`${job.tags?.[i] ?? ''}${job.requests[i]}`);
+        }
+        if (isAlive()) play(Buffer.alloc(4), 8000);
+      }),
+    });
+    open.push(daemon);
+    const answer = await daemon.say({ text: '[囁き]しーっ、お耳を貸してね。', cue: 'pat' });
+    expect(answer.ok).toBe(true);
+    if (!answer.ok) return;
+    expect(await answer.done).toEqual({ spoken: true });
+    const job = deps.speak.mock.calls[0][0];
+    expect(job.requests).toEqual(['しーっ、お耳を貸してね。']);
+    expect(job.tags).toEqual(['[囁き]']);
+    expect(job.harness).toBe('say');
+    expect(job.cue).toBe('pat');
+    expect(deps.app.ensure).toHaveBeenCalledOnce();
+    expect(lines).toEqual([['[囁き]しーっ、お耳を貸してね。', 'pat']]);
+    expect(deps.log).toHaveBeenCalledWith('say: speaking');
+
+    const suppressed = await daemon.say({ text: '[囁き]もういっかい。', cue: null });
+    expect(suppressed.ok).toBe(true);
+    if (!suppressed.ok) return;
+    await suppressed.done;
+    expect(deps.speak.mock.calls[1][0].cue).toBeNull();
+    expect(lines[1]).toEqual(['[囁き]もういっかい。', null]);
+  });
+
+  it('say refuses invalid lines, control or voice off, an unknown tag, and an engine that will not start', async () => {
+    const off = setup({ loadSwitches: () => ({ voice: true, avatar: false, control: false }) });
+    open.push(off.daemon);
+    expect(await off.daemon.say({ text: '[囁き]ねえ。' })).toEqual({
+      ok: false,
+      error: 'control mode is off',
+      fix: 'echan control on',
+    });
+    expect(await off.daemon.say(null)).toEqual({
+      ok: false,
+      error: 'say takes { text: "[囁き]…" }',
+      fix: 'echan say "[囁き]こんにちは"',
+    });
+    expect(await off.daemon.say({ text: '   ' })).toMatchObject({ ok: false });
+    expect(await off.daemon.say({ text: '[囁き]ねえ。', cue: 5 })).toEqual({
+      ok: false,
+      error: 'cue must be a cue name or null',
+      fix: 'echan cues',
+    });
+
+    const voiced = setup({ loadSwitches: () => ({ voice: true, avatar: false, control: true }) });
+    open.push(voiced.daemon);
+    const unknown = await voiced.daemon.say({ text: '[ねむい]ねえ。' });
+    expect(unknown).toMatchObject({ ok: false, error: 'unknown voice tag [ねむい]' });
+    expect(!unknown.ok && unknown.fix).toContain('use one of:');
+    expect(!unknown.ok && unknown.fix).toContain('[囁き]');
+    expect(await voiced.daemon.say({ text: '[囁き]' })).toMatchObject({
+      ok: false,
+      error: 'nothing to speak',
+    });
+
+    const noVoice = setup({
+      loadSwitches: () => ({ voice: false, avatar: false, control: true }),
+    });
+    open.push(noVoice.daemon);
+    expect(await noVoice.daemon.say({ text: '[囁き]ねえ。' })).toEqual({
+      ok: false,
+      error: 'voice is off',
+      fix: 'echan voice on',
+    });
+
+    const down = setup({
+      loadSwitches: () => ({ voice: true, avatar: false, control: true }),
+      engineUp: async () => false,
+    });
+    open.push(down.daemon);
+    expect(await down.daemon.say({ text: '[囁き]ねえ。' })).toEqual({
+      ok: false,
+      error: 'engine down',
+      fix: 'echan voice on',
+    });
+
+    const broken = setup({
+      loadSwitches: () => ({ voice: true, avatar: true, control: true }),
+      app: {
+        ensure: async () => {
+          throw new Error('boom');
+        },
+        send: async () => false,
+      },
+    });
+    open.push(broken.daemon);
+    expect(await broken.daemon.say({ text: '[囁き]ねえ。' })).toEqual({
+      ok: false,
+      error: 'say failed',
+    });
+    expect(broken.deps.log).toHaveBeenCalledWith('say: boom');
+
+    const badConfig = setup({
+      loadSwitches: () => ({ voice: true, avatar: false, control: true }),
+      loadVoiceConfig: () => {
+        throw new Error('rawModelInput.toLowerCase is not a function');
+      },
+    });
+    open.push(badConfig.daemon);
+    const invalid = await badConfig.daemon.say({ text: '[囁き]ねえ。' });
+    expect(invalid).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('could not load the voice config'),
+    });
+    expect(!invalid.ok && invalid.fix).toContain('config.json');
+  });
 });
 
 describe('startDaemonServer', () => {
@@ -1019,6 +1272,86 @@ describe('startDaemonServer', () => {
       expect((await post('/v1/exit', {})).json).toEqual({ ok: true });
       await new Promise((r) => setImmediate(r));
       expect(onExit).toHaveBeenCalledOnce();
+    } finally {
+      daemon.close();
+      await close();
+    }
+  });
+
+  it('answers /v1/say: queues without wait, waits with it, and reports refusals', async () => {
+    const dir = fresh();
+    const token = 'e'.repeat(64);
+    const socketPath = daemonSocketPath({ env: { ...process.env, ECHAN_HOME: dir }, token });
+    const { daemon, spoken } = setup({
+      loadSwitches: () => ({ voice: true, avatar: false, control: true }),
+    });
+    const { close } = await startDaemonServer({ socketPath, daemon, onExit: vi.fn(), token });
+    try {
+      /** @param {unknown} json */
+      const post = (json) => request({ socketPath, method: 'POST', path: '/v1/say', json, token });
+      const queued = await post({ text: '[囁き]しーっ。' });
+      expect(queued.status).toBe(200);
+      expect(queued.json).toEqual({ ok: true });
+      const waited = await post({ text: '[囁き]ねえ。', wait: true });
+      expect(waited.status).toBe(200);
+      expect(waited.json).toEqual({ ok: true, spoken: true });
+      expect(spoken).toEqual(expect.arrayContaining(['しーっ。', 'ねえ。']));
+      const unknown = await post({ text: '[ねむい]ねえ。' });
+      expect(unknown.status).toBe(400);
+      expect(unknown.json.error).toMatch(/unknown voice tag/);
+      expect(typeof unknown.json.fix).toBe('string');
+      expect(
+        (
+          await request({
+            socketPath,
+            method: 'POST',
+            path: '/v1/say',
+            token,
+            raw: Buffer.from('{'),
+          })
+        ).status
+      ).toBe(400);
+      const big = await request({
+        socketPath,
+        method: 'POST',
+        path: '/v1/say',
+        raw: Buffer.alloc(MAX_EVENT_BYTES + 1, 0x20),
+        token,
+      });
+      expect(big.status).toBe(400);
+    } finally {
+      daemon.close();
+      await close();
+    }
+  });
+
+  it('answers 500 when say itself throws unexpectedly', async () => {
+    const dir = fresh();
+    const token = 'f'.repeat(64);
+    const socketPath = daemonSocketPath({ env: { ...process.env, ECHAN_HOME: dir }, token });
+    const { daemon } = setup();
+    const broken = {
+      ...daemon,
+      say: async () => {
+        throw new Error('boom');
+      },
+    };
+    const { close } = await startDaemonServer({
+      socketPath,
+      daemon: /** @type {any} */ (broken),
+      onExit: vi.fn(),
+      token,
+    });
+    try {
+      const res = await request({
+        socketPath,
+        method: 'POST',
+        path: '/v1/say',
+        json: { text: '[囁き]ねえ。' },
+        token,
+      });
+      expect(res.status).toBe(500);
+      expect(res.json).toEqual({ ok: false, error: 'boom' });
     } finally {
       daemon.close();
       await close();

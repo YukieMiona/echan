@@ -68,6 +68,14 @@ describe('playerSink', () => {
     expect(spawn).not.toHaveBeenCalled();
   });
 
+  it('reports a nonzero player exit to the caller', async () => {
+    const { spawn, procs } = fakeSpawn();
+    const sink = playerSink({ leadMs: 0 }, { spawn, log: vi.fn() });
+    sink.play(pcm(10), 8000);
+    procs[0].emit('close', 1);
+    await expect(sink.finish()).rejects.toThrow(/player/);
+  });
+
   it('logs player errors', () => {
     const { spawn, procs } = fakeSpawn();
     const log = vi.fn();
@@ -137,6 +145,26 @@ describe('appSink', () => {
     ]);
   });
 
+  it('passes an explicit cue override in the chunk, and null suppresses the tag cue', async () => {
+    const app = fakeApp();
+    const sink = appSink({
+      socketPath: '/s',
+      log: () => {},
+      fallback: recorder,
+      request: app.request,
+    });
+    sink.line?.('[囁き]しーっ。', 'pat');
+    sink.play(pcm(50), 8000);
+    sink.line?.('[囁き]ねぇ。', null);
+    sink.play(pcm(50), 8000);
+    sink.line?.('[囁き]ほら。');
+    sink.play(pcm(50), 8000);
+    await sink.finish();
+    expect(app.chunks[0]).toMatchObject({ text: '[囁き]しーっ。', cue: 'pat' });
+    expect(app.chunks[1]).toMatchObject({ text: '[囁き]ねぇ。', cue: null });
+    expect('cue' in app.chunks[2]).toBe(false);
+  });
+
   it('gives the rest to the fallback when the app is gone', async () => {
     const app = fakeApp({ failAudio: true });
     const log = vi.fn();
@@ -182,6 +210,18 @@ describe('appSink', () => {
     expect(mixedBackup.play).toHaveBeenCalledWith(expect.any(Buffer), 16000);
     mixed.stop();
     expect(mixedBackup.stop).toHaveBeenCalledOnce();
+  });
+
+  it('reports a late refusal of the original stream after a rate change', async () => {
+    const sink = appSink({
+      socketPath: '/s',
+      log: vi.fn(),
+      fallback: recorder,
+      request: fakeApp({ audioStatus: 400 }).request,
+    });
+    sink.play(pcm(10), 8000);
+    sink.play(pcm(10, 16000), 16000);
+    await expect(sink.finish()).rejects.toThrow('busy');
   });
 
   it('replays audio and reports the HTTP status when a refusal has no JSON error', async () => {
@@ -241,7 +281,7 @@ describe('appSink', () => {
       request: /** @type {any} */ (request),
     });
     sink.play(pcm(10), 8000);
-    await sink.finish();
+    await expect(sink.finish()).rejects.toThrow('renderer never confirmed playback');
     expect(consumed).toBe(pcm(10).length);
     expect(log).toHaveBeenCalledWith(
       'app audio: renderer never confirmed playback; the player takes over'

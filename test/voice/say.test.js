@@ -22,6 +22,7 @@ import {
   packPart,
   playerArgs,
   polishPcm,
+  sayLine,
   scopedTags,
   shouldUseSpoken,
   speakAll,
@@ -1383,6 +1384,97 @@ describe('formatIrodoriInput on v5', () => {
       '<whisper>ここだけの話だよ。</whisper>',
       '[gentle]えらいね。すごいね。',
     ]);
+  });
+});
+
+describe('sayLine', () => {
+  const config = loadConfig('/data/config.json', {
+    voiceDir: '/plug',
+    read: vi.fn(() => '{}'),
+    home: '/home/me',
+  });
+
+  test('should take a known leading tag and split the text like a reply', () => {
+    expect(sayLine('[囁き]しーっ……お耳を貸してね。', config)).toEqual({
+      ok: true,
+      requests: ['しーっ……お耳を貸してね。'],
+      tag: '[囁き]',
+    });
+    expect(sayLine('おはよう。', config)).toEqual({
+      ok: true,
+      requests: ['おはよう。'],
+      tag: null,
+    });
+  });
+
+  test('should refuse an unknown tag with the tag list, and empty text', () => {
+    const unknown = sayLine('[ねむい]ねえ。', config);
+    expect(unknown).toMatchObject({ ok: false, error: 'unknown voice tag [ねむい]' });
+    expect(!unknown.ok && unknown.fix).toContain('use one of:');
+    expect(!unknown.ok && unknown.fix).toContain('[囁き]');
+    expect(sayLine('[囁き]', config)).toMatchObject({ ok: false, error: 'nothing to speak' });
+  });
+
+  test('should keep the tag map tags when style is disabled', () => {
+    const noStyle = { ...config, style: null };
+    expect(sayLine('[囁き]ねえ。', noStyle)).toMatchObject({ ok: true, tag: '[囁き]' });
+    expect(sayLine('[ねむい]ねえ。', noStyle)).toMatchObject({ ok: false });
+  });
+
+  test('checks tags against the active Irodori version', () => {
+    const v4 = loadConfig('/unused', {
+      read: () =>
+        JSON.stringify({
+          tts: {
+            model: 'irodori-tts',
+            style: null,
+            irodori: {
+              tagEmoji: { '[追加]': '😊' },
+              tagMap: { '[別]': '[other]', '[優しく]': '' },
+            },
+          },
+        }),
+    });
+    expect(sayLine('[追加]ねえ。', v4)).toMatchObject({ ok: true, tag: '[追加]' });
+    expect(sayLine('[別]ねえ。', v4)).toMatchObject({ ok: false });
+    expect(sayLine('　[別]ねえ。', v4)).toMatchObject({ ok: false });
+    expect(sayLine('[優しく]Hello.', { ...v4, model: 'irodori-tts-v5' })).toMatchObject({
+      ok: false,
+    });
+  });
+
+  test('keeps countdowns and mixed language lines in a script', () => {
+    expect(sayLine('始めるよ。3、2、1。Go! おやすみ。', config)).toMatchObject({
+      requests: ['始めるよ。', '3、2、1。', 'Go!', 'おやすみ。'],
+    });
+    expect(sayLine('3、2、1。', config)).toMatchObject({ requests: ['3、2、1。'] });
+  });
+
+  test.each(['3. 2. 1.', '3.\n2.\n1.'])('preserves dotted counts in %j', (text) => {
+    expect(sayLine(text, config)).toMatchObject({ requests: ['3.', '2.', '1.'] });
+  });
+
+  test('reapplies v5 scopes inside quotes and after unspaced ASCII stops', () => {
+    /** @type {typeof config} */
+    const v5 = { ...config, engine: 'irodori', model: 'irodori-tts-v5' };
+    const line = sayLine('[囁き]「こんにちは。ねえ?まだ起きてる!?」', v5);
+    expect(line.ok).toBe(true);
+    if (!line.ok) return;
+    expect(line.requests.map((s) => formatIrodoriInput(line.tag + s, v5.irodori, 5))).toEqual([
+      '<whisper>「こんにちは。</whisper>',
+      '<whisper>ねえ?</whisper>',
+      '<whisper>まだ起きてる!?</whisper>」',
+    ]);
+  });
+
+  test('should speak the whole line past the reply-length cap', () => {
+    const long = 'おじさん、だいすきだよ。'.repeat(60);
+    expect(long.length).toBeGreaterThan(config.maxChars);
+    const parsed = sayLine(`[囁き]${long}`, config);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.requests.length).toBe(60);
+    expect(parsed.requests.join('')).toBe(long);
   });
 });
 

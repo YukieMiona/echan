@@ -8,7 +8,7 @@ import { lazyPlayer, playerArgs } from '../voice/say.js';
 /**
  * @typedef {{
  *   play: (pcm: Buffer, rate: number) => void,
- *   line?: (input: string) => void,
+ *   line?: (input: string, cue?: string | null) => void,
  *   finish: () => Promise<void>,
  *   stop: () => void,
  * }} Sink
@@ -38,11 +38,16 @@ export function appSink({ socketPath, log, fallback, request = clientRequest, to
   let other = null;
   /** @type {string | null} */
   let pending = null;
+  /** An explicit cue for the pending line: undefined keeps the tag's cue, null plays none. */
+  /** @type {string | null | undefined} */
+  let pendingCue;
   /** @type {Buffer[]} PCM written to the app stream, replayed if it reads the stream and refuses. */
   let written = [];
   let samples = 0;
   let rate = 0;
   let dead = false;
+  /** @type {Error | undefined} */
+  let failure;
   let stopped = false;
 
   /**
@@ -50,10 +55,13 @@ export function appSink({ socketPath, log, fallback, request = clientRequest, to
    * @param {boolean} [replayAll] the app answered non-200 without starting playback
    */
   const lost = (error, replayAll = false) => {
+    const reason = error instanceof Error ? error : new Error(String(error));
+    // A rate change handed later takes to the player, but the first stream still failed.
+    if (!stream) failure = reason;
     if (stopped || dead) return;
     dead = true;
     abort.abort();
-    log(`app audio: ${error instanceof Error ? error.message : error}; the player takes over`);
+    log(`app audio: ${reason.message}; the player takes over`);
     if (replayAll) {
       // The app read the stream before refusing to play, so replay every PCM write.
       other ??= fallback();
@@ -61,6 +69,7 @@ export function appSink({ socketPath, log, fallback, request = clientRequest, to
     } else {
       // A connection failure leaves the unread buffered PCM; already-sent PCM may have played.
       const source = /** @type {PassThrough} */ (stream);
+      if (source.readableLength < samples * 2) failure = reason;
       /** @type {Buffer[]} */
       const unread = [];
       let chunk = /** @type {Buffer | null} */ (source.read());
@@ -97,8 +106,9 @@ export function appSink({ socketPath, log, fallback, request = clientRequest, to
   }
 
   return {
-    line: (input) => {
+    line: (input, cue) => {
       pending = input;
+      pendingCue = cue;
     },
     play: (pcm, r) => {
       if (stopped) return;
@@ -112,12 +122,19 @@ export function appSink({ socketPath, log, fallback, request = clientRequest, to
         other ??= fallback();
         if (pending !== null) other.line?.(pending);
         pending = null;
+        pendingCue = undefined;
         return other.play(pcm, r);
       }
       if (!stream) open(r);
       if (pending !== null) {
-        const json = { generation, offset: samples, text: pending };
+        const json = {
+          generation,
+          offset: samples,
+          text: pending,
+          ...(pendingCue !== undefined && { cue: pendingCue }),
+        };
         pending = null;
+        pendingCue = undefined;
         request({
           socketPath,
           path: '/v1/chunk',
@@ -136,6 +153,7 @@ export function appSink({ socketPath, log, fallback, request = clientRequest, to
       stream?.end();
       await done;
       await other?.finish();
+      if (failure) throw failure;
     },
     stop: () => {
       stopped = true;
@@ -156,15 +174,24 @@ export function playerSink(config, { spawn = nodeSpawn, log }) {
   let child = null;
   /** @type {Promise<void>} */
   let closed = Promise.resolve();
+  /** @type {Error | undefined} */
+  let failure;
   let stopped = false;
   const playback = lazyPlayer((rate) => {
     const [cmd, args] = playerArgs(config.player ?? null, rate);
     const proc = spawn(cmd, args, { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
     child = proc;
-    proc.on('error', (error) => log(`player: ${error.message}`));
-    proc.stdin?.on('error', (error) => log(`player input: ${error.message}`));
+    proc.on('error', (error) => {
+      failure ??= error;
+      log(`player: ${error.message}`);
+    });
+    proc.stdin?.on('error', (error) => {
+      failure ??= error;
+      log(`player input: ${error.message}`);
+    });
     closed = new Promise((resolve) => {
-      proc.once('close', () => {
+      proc.once('close', (code, signal) => {
+        if (code !== 0) failure ??= new Error(`player exited with ${signal ?? code}`);
         playback.stop();
         resolve();
       });
@@ -181,6 +208,7 @@ export function playerSink(config, { spawn = nodeSpawn, log }) {
       playback.finish();
       child?.stdin?.end();
       await closed;
+      if (!stopped && failure) throw failure;
     },
     stop: () => {
       stopped = true;
