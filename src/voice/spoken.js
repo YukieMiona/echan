@@ -10,6 +10,7 @@ import { SUMMARY_MODELS, validSummaryModel } from '../shared/summary.js';
 import os from 'node:os';
 import { redactSecrets } from '../agents/redact.js';
 import { splitRequests, toSpeech } from './speech.js';
+import { splitDisplay, rememberDisplay } from './zh-display.js';
 import { runWriter } from './writer.js';
 import { runDsh } from './dsh.js';
 import {
@@ -169,7 +170,8 @@ export function parseSpoken(answer, style, limits) {
   /** @type {Part} */
   const out = { requests: [], tags: [] };
   let total = 0;
-  for (const line of answer.split(/\r?\n/)) {
+  for (const raw of answer.split(/\r?\n/)) {
+    const { speak: line, show, line: lineId } = splitDisplay(raw);
     const m = /** @type {RegExpMatchArray} */ (line.trim().match(/^(\[[^\]\n]+\])?\s*([\s\S]*)$/));
     const tag = m[1] && m[1] in style.tags ? m[1] : null;
     for (const request of toSpeech(m[2], {
@@ -179,6 +181,7 @@ export function parseSpoken(answer, style, limits) {
       if (total + request.length > limits.maxChars) return out;
       out.requests.push(request);
       out.tags.push(tag);
+      rememberDisplay(request, show, lineId);
       total += request.length;
     }
   }

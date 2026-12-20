@@ -10,6 +10,7 @@ import { releaseWriter } from '../voice/writer.js';
 import { dshRoute } from '../voice/dsh.js';
 import { approvalLine } from './approval.js';
 import { bubbleLines, showLines, toolHook } from './avatar.js';
+import { displayOnce } from '../voice/zh-display.js';
 import { toHookInput } from './events.js';
 import { createRunner } from './runner.js';
 import { displayLine, sayLine } from '../voice/say.js';
@@ -135,6 +136,7 @@ export function createDaemon(deps) {
    */
   async function play(job, config, toApp, ctx) {
     const sink = deps.makeSink(config, toApp);
+    const shownOnce = displayOnce();
     ctx.onCancel(() => sink.stop());
     let played = false;
     const result = await deps.speak(job, config, {
@@ -142,11 +144,12 @@ export function createDaemon(deps) {
         if (pcm.length) played = true;
         sink.play(pcm, rate);
       },
-      onLine: (input) =>
-        sink.line?.(
-          Array.isArray(job.tags) ? displayLine(input, job.tags[0] ?? null) : input,
-          job.cue
-        ),
+      onLine: (input) => {
+        if (Array.isArray(job.tags)) return sink.line?.(displayLine(input, job.tags[0] ?? null), job.cue);
+        // A later take of a line whose Chinese is up already keeps that bubble.
+        const text = shownOnce(input);
+        if (text !== null) sink.line?.(text, job.cue);
+      },
       isAlive: job.tags ? ctx.isAlive : () => ctx.isAlive() && automatic(),
       log,
     });

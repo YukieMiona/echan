@@ -5,6 +5,7 @@
 import { toSpeech } from '../voice/speech.js';
 import { spokenParts } from '../voice/spoken.js';
 import { rulesTag } from '../voice/tag.js';
+import { displayOnce } from '../voice/zh-display.js';
 
 export const BUBBLE_CHARS = 80;
 const BUBBLE_LINES = 2;
@@ -60,9 +61,11 @@ export async function bubbleLines(reply, config, deps) {
       { harness: deps.harness, log: deps.log, clean }
     );
     const part = await first;
+    const once = displayOnce();
     return part.requests
-      .slice(0, BUBBLE_LINES)
-      .map((text, i) => ({ text, tag: part.tags[i] ?? rulesTag(text, style) }));
+      .map((text, i) => ({ text: once(text), tag: part.tags[i] ?? rulesTag(text, style) }))
+      .filter((line) => line.text !== null)
+      .slice(0, BUBBLE_LINES);
   }
   /** @type {Line[]} */
   const lines = [];
