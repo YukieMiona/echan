@@ -353,7 +353,9 @@ export function spokenParts(reply, config, deps) {
       } catch (error) {
         deps.log?.(`spoken writer failed: ${error instanceof Error ? error.message : error}`);
       }
-      if (out.requests.length === 0 && left > 0) {
+      // With no usable line, stay silent: the raw reply can be in a language the voice does not
+      // speak. ECHAN_RAW_FALLBACK=1 restores the fallback to the first sentences.
+      if (out.requests.length === 0 && left > 0 && process.env.ECHAN_RAW_FALLBACK === '1') {
         const fallbackMax = spoken.minChars > 0 ? Math.min(spoken.minChars, left) : left;
         const requests = firstSentences(chunk, fallbackMax, left, config.chunkChars);
         out = { requests, tags: requests.map(() => null) };
