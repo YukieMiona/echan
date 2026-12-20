@@ -56,6 +56,12 @@ body {
   z-index: 1;
 }
 
+/* Yusei Magic lacks most simplified characters, so Chinese lines use a Chinese handwriting
+   font when one is installed. */
+#bubble:lang(zh-CN) {
+  font-family: 'DFHanziPenW5-A', '华康翩翩体W5-A', 'Microsoft YaHei UI', sans-serif;
+}
+
 /* A small heart on the bottom-left corner (the top has no room for it in a full box). */
 #bubble::before {
   content: '♡';

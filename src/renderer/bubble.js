@@ -181,6 +181,9 @@ export function createBubble(el) {
       chars = [...text];
       const step = Math.min(60, Math.min(1500, (seconds * 1000) / 3) / Math.max(1, chars.length));
       el.hidden = false;
+      // Chinese lines get a Chinese font. With voice tags removed, a line with kana or without Han stays Japanese.
+      const plain = String(text).replace(/\[[^\]\n]*\]|<[^>\n]*>/g, '');
+      el.lang = /[\u3040-\u30ff]/.test(plain) || !/[\u4e00-\u9fff]/.test(plain) ? 'ja' : 'zh-CN';
       layout(text);
       el.textContent = '';
       position();
