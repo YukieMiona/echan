@@ -110,8 +110,40 @@ describe('redact', () => {
       ['{"api_key": "short-token"}', `{"api_key": ${REDACTED}}`],
       ['{"password": "hunter2"}', `{"password": ${REDACTED}}`],
       ["{'client_secret': 'xyz'}", `{'client_secret': ${REDACTED}}`],
+      ['otp: 123456', `otp: ${REDACTED}`],
+      ['pin: 4321', `pin: ${REDACTED}`],
+      ['x-api-key: 123456', `x-api-key: ${REDACTED}`],
+      ['login_otp=987654', `login_otp=${REDACTED}`],
+      ['password: `123456` だよ。', `password: ${REDACTED} だよ。`],
+      ['x-api-key=`two words`', `x-api-key=${REDACTED}`],
+      ['password=abcd,4321', `password=${REDACTED}`],
+      ['password=abc,YWJjZA==', `password=${REDACTED}`],
+      ['password=abc,YWI= だよ。', `password=${REDACTED} だよ。`],
+      ['password=`$TOKEN password=synthetic`', `password=${REDACTED}`],
+      ['x-api-key=`$TOKEN pin: 4321`', `x-api-key=${REDACTED}`],
+      ['x-api-key=abcd,4321,pin: 9876', `x-api-key=${REDACTED},pin: ${REDACTED}`],
+      ['password=abc,pin= 4321', `password=${REDACTED},pin= ${REDACTED}`],
+      ['x-api-key=abc,"pin": 9876', `x-api-key=${REDACTED},"pin": ${REDACTED}`],
+      ['pin: ``abc`def`` だよ。', `pin: ${REDACTED} だよ。`],
+      ['pin: 1234,次に進む', `pin: ${REDACTED},次に進む`],
+      ['TOKEN=`one two\n次の行', `TOKEN=${REDACTED}\n次の行`],
+      ['otp: `123456`、password: `abc,def`。', `otp: ${REDACTED}、password: ${REDACTED}。`],
+      [
+        '値は `otp: 123456`、`pin: 4321` だよ。',
+        `値は \`otp: ${REDACTED}\`、\`pin: ${REDACTED}\` だよ。`,
+      ],
+      [
+        '値は `password: 123456`、`pin: 4321` だよ。',
+        `値は \`password: ${REDACTED}\`、\`pin: ${REDACTED}\` だよ。`,
+      ],
+      ['値は otp: 123456、pin: 4321 だよ。', `値は otp: ${REDACTED}、pin: ${REDACTED} だよ。`],
     ])('should keep the name and redact the value in %s', (input, expected) => {
       expect(redactSecrets(input)).toBe(expected);
+    });
+
+    test('should not redact ordinary words containing pin or otp', () => {
+      const text = 'spin: 10, pinned: true, pin-version: 2';
+      expect(redactSecrets(text)).toBe(text);
     });
 
     test.each([
@@ -121,6 +153,10 @@ describe('redact', () => {
       ['a command substitution', 'GH_TOKEN=$(gh auth token --user someone) gh repo view'],
       ['a placeholder', 'GITHUB_TOKEN=<your token> pnpm x'],
       ['an already redacted value', `GITHUB_TOKEN=${REDACTED} pnpm x`],
+      ['counts and references before punctuation', 'max_tokens: 4096, TOKEN=$GITHUB_TOKEN, OK'],
+      ['a code-wrapped count', 'max_tokens: `4096`'],
+      ['a count before Latin prose', 'max_tokens=123,ok'],
+      ['a code-wrapped reference', 'x-api-key=`$TOKEN`'],
     ])('should keep %s, which is not a secret value', (_label, text) => {
       expect(redactSecrets(text)).toBe(text);
     });

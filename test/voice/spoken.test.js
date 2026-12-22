@@ -435,11 +435,23 @@ describe('spokenParts', () => {
 
   test('should redact secrets before the reply reaches the writer', async () => {
     const run = ok('[甘えるように]できた。\n');
-    const secret = `${'あ'.repeat(20)}。 API_KEY=sk-abcdefghijklmnopqrstuvwxyz123456`;
+    const secret = `${'あ'.repeat(20)}。 API_KEY=sk-abcdefghijklmnopqrstuvwxyz123456 値は \`otp: 123456\`、\`pin: 4321\` と \`x-api-key: 999999\` だよ。`;
     await spokenParts(secret, config, { harness: 'claude', run, env: {} })[0];
-    expect(/** @type {any} */ (run).mock.calls[0][2].input).not.toContain(
-      'sk-abcdefghijklmnopqrstuvwxyz123456'
-    );
+    const prompt = /** @type {any} */ (run).mock.calls[0][2].input;
+    expect(prompt).not.toContain('sk-abcdefghijklmnopqrstuvwxyz123456');
+    expect(prompt).not.toContain('123456');
+    expect(prompt).not.toContain('4321');
+    expect(prompt).not.toContain('999999');
+  });
+
+  test('masks code-wrapped and comma-containing values in the writer prompt and fallback', async () => {
+    const run = ok('');
+    const reply = '確認中。password: `123456`、x-api-key=abcd,4321,pin: 9876 だよ。';
+    const part = await spokenParts(reply, config, { harness: 'claude', run, env: {} })[0];
+    const prompt = /** @type {any} */ (run).mock.calls[0][2].input;
+    expect(prompt).toContain('password: [REDACTED]、x-api-key=[REDACTED],pin: [REDACTED] だよ。');
+    expect(part.requests.join('')).not.toMatch(/123456|abcd|4321|9876/);
+    expect(part.requests[0]).toBe('確認中。');
   });
 
   test('should pass an already clean reply to the writer without redacting it again', async () => {

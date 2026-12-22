@@ -126,13 +126,137 @@ describe('toSpeech', () => {
     expect(toSpeech('`pnpm task verify` passed. `pnpm check` also passed.', config)).toEqual([]);
   });
 
-  test('keeps a short identifier in inline code and drops a long command', () => {
+  test('keeps a short identifier in inline code and replaces a dropped command before a particle', () => {
     expect(
       toSpeech(
         '既定は `"jev"` にしたよ。`pnpm exec vitest run --config a.js` で確かめたの。',
         config
       )
-    ).toEqual(['既定は jev にしたよ。', 'で確かめたの。']);
+    ).toEqual(['既定は jev にしたよ。', 'コマンドで確かめたの。']);
+    expect(toSpeech('`pnpm check` の結果だよ。', config)).toEqual(['チェック の結果だよ。']);
+  });
+
+  test('keeps function and method names from inline code calls without their arguments', () => {
+    expect(
+      toSpeech(
+        '`toSpeech(text, UNCAPPED)` の時点で、選んだ文を `splitRequests()` で分割したあとに `.filter(hasJapanese)` をかけると落ちるよ。',
+        { maxChars: 600, chunkChars: 120 }
+      )
+    ).toEqual([
+      'toSpeech の時点で、選んだ文を splitRequests で分割したあとに filter をかけると落ちるよ。',
+    ]);
+    expect(toSpeech("`win.setAlwaysOnTop(true, 'floating')` を呼ぶよ。", config)).toEqual([
+      'setAlwaysOnTop を呼ぶよ。',
+    ]);
+    expect(toSpeech("`readFile('src/voice/speech.js')` を呼ぶよ。", config)).toEqual([
+      'readFile を呼ぶよ。',
+    ]);
+    expect(toSpeech("`readFile('src/voice/speech.js')` だよ。", config)).toEqual([
+      'readFile だよ。',
+    ]);
+    expect(toSpeech('`re.test(/a/g)` を呼ぶよ。', config)).toEqual(['test を呼ぶよ。']);
+    expect(toSpeech('`text.includes("(")` で判定するよ。', config)).toEqual([
+      'includes で判定するよ。',
+    ]);
+    expect(toSpeech('`text.replace(/"/g, "")` で消すよ。', config)).toEqual(['replace で消すよ。']);
+    expect(toSpeech('`foo() + bar()` の結果だよ。', config)).toEqual(['その処理の結果だよ。']);
+    expect(toSpeech('この条件 `area.width > 0 && area.height > 0` で判定するよ。', config)).toEqual(
+      ['この条件 で判定するよ。']
+    );
+    expect(toSpeech('このコマンド `git status` で確認するよ。', config)).toEqual([
+      'このコマンド で確認するよ。',
+    ]);
+  });
+
+  test('does not silence a short Japanese reply because of kept inline-code identifiers', () => {
+    const reply = ['修正済み。', '- `setAlwaysOnTop()`', '- `setWindowPos()`'].join('\n');
+    expect(toSpeech(reply, config)).toEqual(['修正済み。']);
+  });
+
+  test('keeps simple boolean or numeric key-value inline code and falls back for complex expressions', () => {
+    expect(toSpeech('`jev: true` の時は `scale: 3.9` にしたよ。', config)).toEqual([
+      'jev true の時は scale 3.9 にしたよ。',
+    ]);
+    expect(toSpeech('`chunkChars: 80` と `maxChars: 600` だよ。', config)).toEqual([
+      'chunkChars 80 と maxChars 600 だよ。',
+    ]);
+    expect(toSpeech('`area.width > 0 && area.height > 0` のときだよ。', config)).toEqual([
+      'その処理のときだよ。',
+    ]);
+    const out = toSpeech('`token: sk-abcdefghijklmnopqrstuvwxyz123456` の時だよ。', config);
+    expect(out.join('')).not.toMatch(/sk-/);
+    expect(out).toEqual(['の時だよ。']);
+    // Numeric secret key-value pairs (including keys unknown to redactSecrets) must never be spoken.
+    const numSecret = toSpeech(
+      '原因は `token: 482910` でした。設定は `password: 123456` です。`password: 123456` では動かないよ。',
+      config
+    );
+    expect(numSecret.join('')).not.toMatch(/123456|482910|password|token/);
+    expect(numSecret).toEqual(['原因は でした。', '設定は です。', 'では動かないよ。']);
+    const otpSecret = toSpeech(
+      '`otp: 123456` でログインしたよ。`x-api-key: 123456` を設定したよ。',
+      config
+    );
+    expect(otpSecret.join('')).not.toMatch(/123456|otp|x-api-key/);
+  });
+
+  test('drops backticked file:line references and labels backticked file paths and URLs before particles', () => {
+    expect(toSpeech('原因は `speech.js:42` だよ。', config)).toEqual(['原因は だよ。']);
+    expect(toSpeech('`DESIGN.md:12` を直したよ。', config)).toEqual(['そのファイルを直したよ。']);
+    expect(toSpeech('`speech.test.js:42` を直したよ。', config)).toEqual([
+      'そのファイルを直したよ。',
+    ]);
+    expect(toSpeech('`speech.js:42:10` を直したよ。', config)).toEqual([
+      'そのファイルを直したよ。',
+    ]);
+    expect(toSpeech('`src/voice/speech.js` を直したよ。', config)).toEqual([
+      'そのファイルを直したよ。',
+    ]);
+    expect(toSpeech('`src/日本語.js` を直したよ。', config)).toEqual(['そのファイルを直したよ。']);
+    expect(toSpeech('`C:\\Program Files\\app.exe` を起動したよ。', config)).toEqual([
+      'そのファイルを起動したよ。',
+    ]);
+    expect(toSpeech('ファイル `src/voice/speech.js` を直したよ。', config)).toEqual([
+      'ファイル を直したよ。',
+    ]);
+    expect(toSpeech('`https://github.com/shino369/echan/pull/48` を開いたよ。', config)).toEqual([
+      'リンクを開いたよ。',
+    ]);
+    expect(toSpeech('空文字 `""` を渡すと落ちるよ。', config)).toEqual([
+      '空文字 を渡すと落ちるよ。',
+    ]);
+  });
+
+  test('handles multi-character particles after dropped commands and expressions', () => {
+    expect(toSpeech('`pnpm exec vitest run` からエラーが出たよ。', config)).toEqual([
+      'コマンドからエラーが出たよ。',
+    ]);
+    expect(
+      toSpeech('`area.width > 0 && area.height > 0` より簡単な条件にしたよ。', config)
+    ).toEqual(['その処理より簡単な条件にしたよ。']);
+  });
+
+  test('drops commit hashes, commit ranges, and arrow-only brackets left empty', () => {
+    expect(
+      toSpeech(
+        'プッシュ完了したよ♡（`9f8ad5d..c934499` → https://github.com/shino369/echan/pull/48）',
+        config
+      )
+    ).toEqual(['プッシュ完了したよ']);
+    expect(toSpeech('コミット `a98a01a` を確認したよ。', config)).toEqual([
+      'コミット を確認したよ。',
+    ]);
+    expect(toSpeech('コミット `7038225` を確認したよ。', config)).toEqual([
+      'コミット を確認したよ。',
+    ]);
+    expect(toSpeech('`9171193..7038225` で直したよ。', config)).toEqual(['コミットで直したよ。']);
+    expect(toSpeech('`a98a01a` を確認したよ。`9f8ad5d..c934499` で直したよ。', config)).toEqual([
+      'コミットを確認したよ。',
+      'コミットで直したよ。',
+    ]);
+    expect(toSpeech('さっきの `a98a01a` が原因だよ。', config)).toEqual([
+      'さっきの コミットが原因だよ。',
+    ]);
   });
 
   test('keeps fractions and numbers with slashes', () => {
