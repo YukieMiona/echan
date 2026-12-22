@@ -54,6 +54,17 @@ describe('unified config loading', () => {
   });
 });
 
+describe('extra voices', () => {
+  test('should resolve the files and drop entries that are no voice', () => {
+    expect(load({ tts: {} }).extraVoices).toEqual({});
+    expect(load({ tts: { extraVoices: ['a.gguf'] } }).extraVoices).toEqual({});
+    const extraVoices = { mine: '~/v/mine.voice.gguf', 'a=b': '/v/x.gguf', none: '', num: 3 };
+    expect(load({ tts: { extraVoices } }).extraVoices).toEqual({
+      mine: path.join('/home/me', 'v/mine.voice.gguf'),
+    });
+  });
+});
+
 describe('Irodori-TTS v5 presets', () => {
   test('should run v5 at 40 steps by default and 16 steps as the faster preset', () => {
     expect(resolveModelPreset('irodori-tts-v5')).toEqual({

@@ -89,6 +89,27 @@ describe('engineArgs', () => {
     expect(engineArgs(config, false)[1]).not.toContain('--add-voice');
   });
 
+  test('should add the extra voices of the engine and leave out the unusable ones', () => {
+    const extraVoices = {
+      echan: '/v/other.voice.gguf',
+      mine: '/v/mine.voice.gguf',
+      drama: '/v/drama.voice.gguf',
+      gone: '/v/gone.voice.gguf',
+    };
+    const codecs = /** @type {Record<string, string>} */ ({
+      '/v/other.voice.gguf': 'irodori',
+      '/v/mine.voice.gguf': 'irodori',
+      '/v/drama.voice.gguf': 'drama',
+    });
+    const codecOf = (/** @type {string} */ file) => codecs[file] ?? null;
+    const args = engineArgs({ ...irodoriConfig, extraVoices }, true, codecOf)[1];
+    expect(args.filter((arg) => arg.includes('.voice.gguf'))).toEqual([
+      'echan=/plug/voices/echan-irodori.voice.gguf',
+      'mine=/v/mine.voice.gguf',
+    ]);
+    expect(args.filter((arg) => arg === '--add-voice')).toHaveLength(2);
+  });
+
   test('should pass --device when configured and keep catalog model names verbatim', () => {
     expect(engineArgs({ ...irodoriConfig, device: 'cpu' }, true)).toEqual([
       '/bin/speech',

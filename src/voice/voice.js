@@ -47,9 +47,10 @@ const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
 /**
  * @param {VoiceConfig} config
  * @param {boolean} hasVoice
+ * @param {(file: string) => string | null} [codecOf]
  * @returns {[string, string[]]}
  */
-export function engineArgs(config, hasVoice) {
+export function engineArgs(config, hasVoice, codecOf = voiceCodec) {
   const args = [
     'serve',
     config.model,
@@ -61,6 +62,12 @@ export function engineArgs(config, hasVoice) {
   ];
   if (config.device) args.push('--device', config.device);
   if (hasVoice) args.push('--add-voice', `${config.voice}=${config.voiceFile}`);
+  // The engine does not start with a voice file that it cannot read, so an unusable extra one is left out.
+  for (const [name, file] of Object.entries(config.extraVoices)) {
+    if (name !== config.voice && codecOf(file) === config.engine) {
+      args.push('--add-voice', `${name}=${file}`);
+    }
+  }
   return [config.speech, args];
 }
 

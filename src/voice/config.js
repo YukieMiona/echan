@@ -255,6 +255,11 @@ export const DEFAULTS = {
   model: '~/Models/drama-3-japanese/Drama-35B-A3B-Japanese-v3-Q4_K.gguf',
   voiceFile: 'voices/echan.voice.gguf',
   voice: 'echan',
+  /**
+   * More voices for the engine to load, name to `.voice.gguf` file, for other local programs that use
+   * its `/v1/audio/speech`. A file that is missing or made for another engine is left out.
+   */
+  extraVoices: /** @type {Record<string, string>} */ ({}),
   port: 8199,
   irodori: IRODORI_DEFAULTS,
   maxChars: 600,
@@ -522,6 +527,11 @@ export function loadConfig(configFile, options = {}) {
       : config.speech;
   config.model = isModelPath(config.model) ? resolvePath(config.model, dir, home) : config.model;
   config.voiceFile = resolvePath(config.voiceFile, dir, home);
+  config.extraVoices = Object.fromEntries(
+    Object.entries(isObject(user.extraVoices) ? user.extraVoices : {})
+      .filter(([name, file]) => OWN_VOICE_NAME.test(name) && typeof file === 'string' && file)
+      .map(([name, file]) => [name, resolvePath(file, dir, home)])
+  );
   config.tagger.local.model = resolvePath(config.tagger.local.model, dir, home);
   return config;
 }
