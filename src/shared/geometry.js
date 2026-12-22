@@ -2,6 +2,8 @@
 
 /** The window at scale 1: a 360 x 640 avatar area at the bottom right plus room for the bubble. */
 export const BASE = { width: 480, height: 760, margin: 16 };
+/** The #stage avatar area inside BASE (bottom-right, matching style.css 75vw x 84.21vh). */
+const STAGE = { width: 360, height: 640 };
 /** Where her face is inside the window, as fractions of its width and height. */
 const HEAD = { x: 0.625, y: 0.31 };
 
@@ -13,7 +15,7 @@ const HEAD = { x: 0.625, y: 0.31 };
 /** @param {number} scale */
 export function clampScale(scale) {
   if (!Number.isFinite(scale)) return 1;
-  return Math.round(Math.min(2, Math.max(0.5, scale)) * 10) / 10;
+  return Math.round(Math.min(4, Math.max(0.5, scale)) * 10) / 10;
 }
 
 /** @param {number} scale */
@@ -21,12 +23,34 @@ export function windowSize(scale) {
   return { width: Math.round(BASE.width * scale), height: Math.round(BASE.height * scale) };
 }
 
-/** @param {Rect} r @param {Point} p */
-const contains = (r, p) => p.x >= r.x && p.y >= r.y && p.x < r.x + r.width && p.y < r.y + r.height;
+/**
+ * True when enough of the avatar area (#stage, bottom-right of [bounds]) overlaps [workArea] to
+ * keep a saved position on that display — at least half of the smaller of the avatar area and
+ * display along each axis, ignoring the transparent bubble margin above and left of her.
+ * @param {Rect} bounds
+ * @param {Rect} workArea
+ */
+function isVisibleOn(bounds, workArea) {
+  const width = bounds.width * (STAGE.width / BASE.width);
+  const height = bounds.height * (STAGE.height / BASE.height);
+  const stage = {
+    x: bounds.x + bounds.width - width,
+    y: bounds.y + bounds.height - height,
+    width,
+    height,
+  };
+  const area = visibleArea(stage, workArea);
+  return (
+    area.width > 0 &&
+    area.height > 0 &&
+    area.width >= Math.min(stage.width, workArea.width) / 2 &&
+    area.height >= Math.min(stage.height, workArea.height) / 2
+  );
+}
 
 /**
- * The window bounds: the saved position when its middle is still on a display, else the bottom
- * right of the primary work area.
+ * The window bounds: the saved position when it still covers a display, else the bottom right of
+ * the primary work area.
  * @param {Point | undefined} saved
  * @param {Rect[]} workAreas
  * @param {Rect} primary
@@ -36,8 +60,8 @@ const contains = (r, p) => p.x >= r.x && p.y >= r.y && p.x < r.x + r.width && p.
 export function placeWindow(saved, workAreas, primary, scale) {
   const size = windowSize(scale);
   if (saved) {
-    const middle = { x: saved.x + size.width / 2, y: saved.y + size.height / 2 };
-    if (workAreas.some((r) => contains(r, middle))) return { x: saved.x, y: saved.y, ...size };
+    const candidate = { x: saved.x, y: saved.y, ...size };
+    if (workAreas.some((r) => isVisibleOn(candidate, r))) return candidate;
   }
   return {
     x: primary.x + primary.width - size.width - BASE.margin,
