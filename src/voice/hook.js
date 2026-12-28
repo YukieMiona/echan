@@ -22,6 +22,7 @@ import { toSpeech } from './speech.js';
  *     last_assistant_message?: unknown,
  *     dsh_model?: unknown,
  *     dsh_native?: boolean,
+ *     echan_quiet?: unknown,
  *     transcript_path?: unknown,
  *     transcriptPath?: unknown,
  *     turn_id?: unknown,

@@ -293,6 +293,39 @@ describe('createDaemon', () => {
     expect(deps.log).toHaveBeenCalledWith('claude stop: speaking');
   });
 
+  it('shows a quiet reply in the dialogue box and does not speak it', async () => {
+    const { daemon, deps } = setup({ loadSwitches: () => ({ voice: true, avatar: true }) });
+    open.push(daemon);
+    const event = stop('おわったよ。');
+    daemon.event({ ...event, payload: { ...event.payload, echan_quiet: true } });
+    await flush(daemon);
+    expect(deps.speak).not.toHaveBeenCalled();
+    expect(deps.bubble).toHaveBeenCalledOnce();
+  });
+
+  it('does not let a quiet reply cut off a line in progress', async () => {
+    let alive = () => true;
+    /** @type {() => void} */
+    let finish = () => {};
+    const { daemon, deps } = setup({
+      loadSwitches: () => ({ voice: true, avatar: true }),
+      speak: vi.fn(async (_job, _config, { isAlive }) => {
+        alive = isAlive;
+        await new Promise((resolve) => (finish = () => resolve(undefined)));
+      }),
+    });
+    open.push(daemon);
+    daemon.event(stop('いま話しているよ。'));
+    await flush(daemon);
+    const event = stop('おわったよ。', 'other');
+    daemon.event({ ...event, payload: { ...event.payload, echan_quiet: true } });
+    await flush(daemon);
+    expect(deps.speak).toHaveBeenCalledOnce();
+    expect(alive()).toBe(true);
+    expect(deps.bubble).not.toHaveBeenCalled();
+    finish();
+  });
+
   it('does nothing with both switches off', async () => {
     const { daemon, deps } = setup({ loadSwitches: () => ({ voice: false, avatar: false }) });
     open.push(daemon);

@@ -399,8 +399,14 @@ export function createDaemon(deps) {
       return;
     }
 
+    // The sender can mark one reply as not worth speaking. It never cuts off a line in progress.
+    const quiet = input.raw?.echan_quiet === true;
+    if (quiet && runner.busy) {
+      log(`${input.harness} stop: quiet reply dropped, busy`);
+      return;
+    }
     let reason = 'voice off';
-    if (switches.voice) {
+    if (switches.voice && !quiet) {
       const result = await handleStop(input, effectiveConfig, {
         up: replyEngine,
         start: (job) => start({ kind: 'speak', job, config: effectiveConfig, toApp }),
