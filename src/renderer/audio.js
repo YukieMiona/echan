@@ -37,10 +37,22 @@ export function createAudio({ muted, onChunk, onEnd }) {
     if (!ctx) {
       ctx = new AudioContext();
       gain = ctx.createGain();
+      gain.gain.value = muted() ? 0 : 1;
       gain.connect(ctx.destination);
     }
     if (ctx.state === 'suspended') void ctx.resume();
     return { ctx, gain: /** @type {GainNode} */ (gain) };
+  }
+
+  /**
+   * Drops the context, so the next stream opens the output device again. The clock of a context can
+   * stop for good while the app runs, and then no later stream would be heard or finish.
+   */
+  function release() {
+    const old = ctx;
+    ctx = null;
+    gain = null;
+    old?.close().catch(() => {});
   }
 
   /** Stops the current stream at once. */
@@ -63,6 +75,8 @@ export function createAudio({ muted, onChunk, onEnd }) {
   /** @param {number} id @param {number} rate @param {string | null} generation */
   function start(id, rate, generation) {
     stop();
+    // Here and not at the end of a stream: closing cuts sound that the device still has to play.
+    release();
     chunks.start(generation);
     /** @type {() => void} */
     let finish = () => {};
