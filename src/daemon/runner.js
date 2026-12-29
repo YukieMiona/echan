@@ -15,7 +15,7 @@
  * }} options
  */
 export function createRunner({ run, log, onIdle = () => {} }) {
-  /** @type {{ alive: boolean, cancels: (() => void)[], done: Promise<unknown> } | null} */
+  /** @type {{ job: J, alive: boolean, cancels: (() => void)[], done: Promise<unknown> } | null} */
   let current = null;
 
   /** @param {NonNullable<typeof current>} task */
@@ -41,7 +41,7 @@ export function createRunner({ run, log, onIdle = () => {} }) {
   function start(job) {
     cancel();
     /** @type {NonNullable<typeof current>} */
-    const task = { alive: true, cancels: [], done: Promise.resolve() };
+    const task = { job, alive: true, cancels: [], done: Promise.resolve() };
     current = task;
     task.done = Promise.resolve()
       .then(() =>
@@ -67,6 +67,10 @@ export function createRunner({ run, log, onIdle = () => {} }) {
   return {
     start,
     cancel,
+    /** The job that runs now, or null. */
+    get job() {
+      return current?.job ?? null;
+    },
     get busy() {
       return current !== null;
     },

@@ -326,6 +326,20 @@ describe('createDaemon', () => {
     finish();
   });
 
+  it('lets a quiet reply replace a dialogue box that shows', async () => {
+    const { daemon, deps } = setup({
+      loadSwitches: () => ({ voice: true, avatar: true }),
+      bubble: vi.fn(() => new Promise(() => {})),
+    });
+    open.push(daemon);
+    for (const session of ['a', 'b']) {
+      const event = stop('おわったよ。', session);
+      daemon.event({ ...event, payload: { ...event.payload, echan_quiet: true } });
+      await flush(daemon);
+    }
+    expect(deps.bubble).toHaveBeenCalledTimes(2);
+  });
+
   it('does nothing with both switches off', async () => {
     const { daemon, deps } = setup({ loadSwitches: () => ({ voice: false, avatar: false }) });
     open.push(daemon);

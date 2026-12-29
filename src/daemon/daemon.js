@@ -401,7 +401,7 @@ export function createDaemon(deps) {
 
     // The sender can mark one reply as not worth speaking. It never cuts off a line in progress.
     const quiet = input.raw?.echan_quiet === true;
-    if (quiet && runner.busy) {
+    if (quiet && runner.busy && runner.job?.kind !== 'bubble') {
       log(`${input.harness} stop: quiet reply dropped, busy`);
       return;
     }
